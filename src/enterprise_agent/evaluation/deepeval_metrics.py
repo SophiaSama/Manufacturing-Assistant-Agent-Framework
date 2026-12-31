@@ -25,6 +25,7 @@ from deepeval.metrics import (
     ContextualRecallMetric,
     FaithfulnessMetric,
     JevEval,
+    ToolCorrectnessMetric,
 )
 from deepeval.metrics.jev_eval import Choice, Noul, Score
 from deepeval.models import DeepEvalBaseLLM, DeepEvalBaseSystemOneModel, OpenRouterModel
@@ -36,6 +37,10 @@ from enterprise_agent.evaluation.judge import (
     LLMJudgeAPIError,
     is_api_error,
 )
+from enterprise_agent.evaluation.scoring import (
+    UNBUNDLED_PILLAR_THRESHOLDS,
+    evaluate_pillar_checks,
+)
 from enterprise_agent.tracing import (
     attach_trace_metadata,
     attach_trace_tags,
@@ -44,6 +49,7 @@ from enterprise_agent.tracing import (
 
 PINNED_JEV_MODEL = "jev-1.13.0"
 VALID_EVAL_MODES = ("system_one", "hybrid", "llm")
+PILLAR_THRESHOLDS = UNBUNDLED_PILLAR_THRESHOLDS
 
 
 class SafeOpenRouterModel(OpenRouterModel):
@@ -257,6 +263,40 @@ def make_built_in_rag_metrics(
     }
 
 
+def make_tool_correctness_metric(
+    eval_mode: str = "system_one",
+    system_one_model: str | DeepEvalBaseSystemOneModel | None = PINNED_JEV_MODEL,
+    llm_model: str | DeepEvalBaseLLM | None = None,
+    threshold: float = 1.0,
+    include_reason: bool = True,
+    async_mode: bool = False,
+    should_exact_match: bool = False,
+    should_consider_ordering: bool = False,
+) -> ToolCorrectnessMetric:
+    """Create a `ToolCorrectnessMetric` compatible with DeepEval 4.3.x `system_one` mode.
+
+    When `available_tools` is omitted (`None`), DeepEval computes tool correctness
+    deterministically by matching `tools_called` against `expected_tools` without
+    making any LLM or Jev inference calls.
+    """
+    if eval_mode not in VALID_EVAL_MODES:
+        raise ValueError(f"eval_mode must be one of {VALID_EVAL_MODES}, got {eval_mode!r}")
+
+    resolved_llm = resolve_deepeval_llm_model(llm_model=llm_model, eval_mode=eval_mode)
+    kwargs: dict[str, Any] = {
+        "threshold": threshold,
+        "eval_mode": eval_mode,
+        "system_one_model": system_one_model,
+        "include_reason": include_reason,
+        "async_mode": async_mode,
+        "should_exact_match": should_exact_match,
+        "should_consider_ordering": should_consider_ordering,
+    }
+    if resolved_llm is not None:
+        kwargs["model"] = resolved_llm
+    return ToolCorrectnessMetric(**kwargs)
+
+
 def make_manufacturing_jev_eval_metric(
     system_one_model: str | DeepEvalBaseSystemOneModel = PINNED_JEV_MODEL,
     threshold: float = 0.70,
@@ -363,6 +403,85 @@ def make_contradiction_jev_eval_metric(
     )
 
 
+# Domain-agnostic 0–5 rubric for non-manufacturing enterprise domains
+GENERIC_JUDGE_CRITERIA = [
+    "0: Completely incorrect, irrelevant, or fully hallucinated.",
+    "1: Severe factual errors with minimal overlap to the expected answer.",
+    "2: Partially correct, but missing critical facts, values, or introduces noticeable hallucinations.",
+    "3: Mostly correct; captures primary facts with minor omissions or slight phrasing imprecision.",
+    "4: Accurate, well-grounded, and complete with only minor phrasing variations.",
+    "5: Perfect factual match to the expected answer; completely accurate, grounded, and comprehensive.",
+]
+
+
+def make_generic_jev_eval_metric(
+    system_one_model: str | DeepEvalBaseSystemOneModel = PINNED_JEV_MODEL,
+    threshold: float = 0.70,
+    include_reason: bool = True,
+    strict_mode: bool = False,
+    async_mode: bool = False,
+    rubric_levels: list[str] | None = None,
+    name: str = "Domain Quality",
+) -> JevEval:
+    """Create a domain-agnostic quality `JevEval` metric pinned to `jev-1.13.0`.
+
+    Scores accuracy, faithfulness, numerical precision, completeness, and primary
+    failure mode for non-manufacturing domains (e.g. Banking AML, Healthcare, Legal)
+    without manufacturing-specific wording. Uses the same 5-question breakdown
+    shape as `make_manufacturing_jev_eval_metric` for shared scorecard reporting.
+    """
+    evaluation_params = [
+        SingleTurnParams.INPUT,
+        SingleTurnParams.ACTUAL_OUTPUT,
+        SingleTurnParams.EXPECTED_OUTPUT,
+        SingleTurnParams.RETRIEVAL_CONTEXT,
+    ]
+
+    levels = rubric_levels or list(GENERIC_JUDGE_CRITERIA)
+
+    questions = [
+        Score(
+            "How accurately, faithfully, and completely does actual_output answer input compared to expected_output and retrieval_context?",
+            levels=levels,
+            weight=2.0,
+        ),
+        Noul(
+            "actual_output contains zero hallucinated claims, fabricated values, or unsupported document/record references not grounded in expected_output or retrieval_context.",
+            weight=1.5,
+        ),
+        Noul(
+            "Every numerical figure, monetary amount, threshold, date, identifier, rate, and quantitative bound in actual_output is strictly accurate according to expected_output.",
+            weight=1.5,
+        ),
+        Noul(
+            "actual_output addresses all core questions, policy requirements, compliance controls, required actions, and verification steps covered in expected_output.",
+            weight=1.0,
+        ),
+        Choice(
+            "What is the defect status or primary failure mode of actual_output when compared against expected_output?",
+            options={
+                "none": 1.0,
+                "intent_mismatch": 0.2,
+                "missing_procedure": 0.25,
+                "inaccurate_specs": 0.0,
+                "hallucinated_reference": 0.0,
+            },
+            weight=1.0,
+        ),
+    ]
+
+    return JevEval(
+        name=name,
+        evaluation_params=evaluation_params,
+        questions=questions,
+        system_one_model=system_one_model,
+        threshold=threshold,
+        include_reason=include_reason,
+        strict_mode=strict_mode,
+        async_mode=async_mode,
+    )
+
+
 # Generic / Domain-Agnostic Aliases
 build_rag_metrics = make_built_in_rag_metrics
 make_domain_jev_eval_metric = make_manufacturing_jev_eval_metric
@@ -403,6 +522,8 @@ class DeepEvalCaseResult:
     input_tokens: int = 0
     output_tokens: int = 0
     evaluation_cost_usd: float = 0.0
+    tool_correctness: float | None = None
+    pillar_checks: dict[str, bool] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -457,13 +578,16 @@ async def a_evaluate_test_case_with_deepeval(
     llm_model: str | DeepEvalBaseLLM | None = None,
     rag_metrics: dict[str, BaseMetric] | None = None,
     manufacturing_metric: JevEval | None = None,
+    tool_correctness_metric: ToolCorrectnessMetric | None = None,
     contradiction_metric: JevEval | None = None,
     deterministic_checks_map: dict[str, bool] | None = None,
     pass_threshold: float = 0.70,
+    pillar_thresholds: dict[str, float] | None = None,
+    use_unbundled_gating: bool = True,
     raise_on_api_error: bool = True,
     concurrent_metrics: bool = True,
 ) -> DeepEvalCaseResult:
-    """Async variant: Run built-in RAG metrics and custom `JevEval` metric on an `LLMTestCase`."""
+    """Async variant: Run built-in RAG metrics, ToolCorrectnessMetric, and custom `JevEval` metric on an `LLMTestCase`."""
     if rag_metrics is None:
         rag_metrics = make_built_in_rag_metrics(
             eval_mode=eval_mode,
@@ -476,10 +600,22 @@ async def a_evaluate_test_case_with_deepeval(
             threshold=pass_threshold,
         )
 
+    expected_tools = list(getattr(test_case, "expected_tools", None) or [])
+    should_measure_tools = bool(expected_tools)
+    if tool_correctness_metric is None and should_measure_tools:
+        tool_correctness_metric = make_tool_correctness_metric(
+            eval_mode=eval_mode,
+            system_one_model=system_one_model,
+            llm_model=llm_model,
+            threshold=(pillar_thresholds or PILLAR_THRESHOLDS).get("tool_correctness", 1.0),
+        )
+
     all_metrics: dict[str, BaseMetric] = {
         **rag_metrics,
         "manufacturing_quality": manufacturing_metric,
     }
+    if tool_correctness_metric is not None and should_measure_tools:
+        all_metrics["tool_correctness"] = tool_correctness_metric
     if contradiction_metric is not None:
         all_metrics["contradiction_handling"] = contradiction_metric
 
@@ -556,6 +692,13 @@ async def a_evaluate_test_case_with_deepeval(
     prec_score = float(rag_metrics["contextual_precision"].score or 0.0)
     rec_score = float(rag_metrics["contextual_recall"].score or 0.0)
     mfg_score = float(manufacturing_metric.score or 0.0)
+    tool_corr_score: float | None
+    if tool_correctness_metric is not None and should_measure_tools:
+        raw_tc = getattr(tool_correctness_metric, "score", None)
+        tool_corr_score = round(float(raw_tc), 4) if raw_tc is not None else 0.0
+    else:
+        tool_corr_score = None
+        reasons.setdefault("tool_correctness", "No expected tools specified for test case.")
     contra_score = (
         float(contradiction_metric.score)
         if contradiction_metric is not None and contradiction_metric.score is not None
@@ -579,10 +722,7 @@ async def a_evaluate_test_case_with_deepeval(
         else 1.0
     )
 
-    if checks:
-        overall_score = round((det_score + effective_mfg_score) / 2.0, 4)
-    else:
-        overall_score = round(effective_mfg_score, 4)
+    overall_score = round(effective_mfg_score, 4)
 
     non_null_confs = [c for c in confidences.values() if c is not None]
     min_conf = min(non_null_confs) if non_null_confs else None
@@ -601,7 +741,25 @@ async def a_evaluate_test_case_with_deepeval(
         if isinstance(system_one_model, str)
         else system_one_model.get_model_name()
     )
-    passed = overall_score >= pass_threshold
+
+    deepeval_summary_map = {
+        "faithfulness": round(faith_score, 4),
+        "answer_relevancy": round(rel_score, 4),
+        "contextual_precision": round(prec_score, 4),
+        "contextual_recall": round(rec_score, 4),
+        "manufacturing_jev_score": round(effective_mfg_score, 4),
+        "tool_correctness": tool_corr_score,
+    }
+    pillar_checks = evaluate_pillar_checks(
+        det_checks=checks,
+        grounding=None,
+        deepeval_metrics=deepeval_summary_map,
+        thresholds=pillar_thresholds or PILLAR_THRESHOLDS,
+    )
+    if use_unbundled_gating:
+        passed = all(pillar_checks.values())
+    else:
+        passed = overall_score >= pass_threshold
 
     attach_trace_metadata(
         question_id=q_id,
@@ -612,6 +770,7 @@ async def a_evaluate_test_case_with_deepeval(
         answer_relevancy=round(rel_score, 4),
         contextual_precision=round(prec_score, 4),
         contextual_recall=round(rec_score, 4),
+        tool_correctness=tool_corr_score,
         manufacturing_jev_score=round(effective_mfg_score, 4),
         rubric_score_0_to_5=extracted["rubric_score_0_to_5"],
         is_faithful=extracted["is_faithful"],
@@ -663,6 +822,8 @@ async def a_evaluate_test_case_with_deepeval(
         input_tokens=total_input_tokens,
         output_tokens=total_output_tokens,
         evaluation_cost_usd=round(total_cost_usd, 6),
+        tool_correctness=tool_corr_score,
+        pillar_checks=pillar_checks,
     )
 
 
@@ -674,13 +835,16 @@ def evaluate_test_case_with_deepeval(
     llm_model: str | DeepEvalBaseLLM | None = None,
     rag_metrics: dict[str, BaseMetric] | None = None,
     manufacturing_metric: JevEval | None = None,
+    tool_correctness_metric: ToolCorrectnessMetric | None = None,
     contradiction_metric: JevEval | None = None,
     deterministic_checks_map: dict[str, bool] | None = None,
     pass_threshold: float = 0.70,
+    pillar_thresholds: dict[str, float] | None = None,
+    use_unbundled_gating: bool = True,
     raise_on_api_error: bool = True,
     concurrent_metrics: bool = True,
 ) -> DeepEvalCaseResult:
-    """Run built-in RAG metrics and custom `JevEval` metric on an `LLMTestCase`."""
+    """Run built-in RAG metrics, ToolCorrectnessMetric, and custom `JevEval` metric on an `LLMTestCase`."""
     from deepeval.utils import get_or_create_event_loop
 
     loop = get_or_create_event_loop()
@@ -692,9 +856,12 @@ def evaluate_test_case_with_deepeval(
             llm_model=llm_model,
             rag_metrics=rag_metrics,
             manufacturing_metric=manufacturing_metric,
+            tool_correctness_metric=tool_correctness_metric,
             contradiction_metric=contradiction_metric,
             deterministic_checks_map=deterministic_checks_map,
             pass_threshold=pass_threshold,
+            pillar_thresholds=pillar_thresholds,
+            use_unbundled_gating=use_unbundled_gating,
             raise_on_api_error=raise_on_api_error,
             concurrent_metrics=concurrent_metrics,
         )

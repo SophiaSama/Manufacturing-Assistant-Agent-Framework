@@ -1,56 +1,69 @@
-"""Full 75-question evaluation benchmark for the NGA Manufacturing Assistant.
+"""Consolidated live agent benchmark delegating to ``nga.evaluation.eval_runner``.
 
-Runs all questions from eval-questions/questions.json against the live agent,
-scores with deterministic checks + optional LLM-as-judge, and generates a report.
+Supports stratified, token-budget-safe suite profiles:
+- ``smoke`` (8 Qs): fast PR CI check across all 6 categories, L1–L4, Class A recall & SQL injection
+- ``core`` (24 Qs, default): balanced 6 per tier (L1–L4), all 13 capabilities, all 7 release-gate invariants
+- ``full`` (85 Qs): opt-in nightly / archival benchmark
 
 Usage:
-    uv run pytest tests/integration/test_benchmark.py -v -s
-    uv run pytest tests/integration/test_benchmark.py -v -s --judge   # with LLM judge
+    uv run pytest tests/benchmarks/test_benchmark.py -v -s
+    uv run pytest tests/benchmarks/test_benchmark.py --suite smoke -v -s
+    uv run pytest tests/benchmarks/test_benchmark.py --suite core --cache-mode hot --max-tokens 50000 -v -s
+    uv run pytest tests/benchmarks/test_benchmark.py --suite full --max-cost-usd 2.00 -v -s
 """
 
 from __future__ import annotations
 
-import json
-import time
-import uuid
 from pathlib import Path
 from typing import Any
 
 import pytest
 from langchain_chroma import Chroma
-from langchain_core.messages import HumanMessage
 
+from nga.cache import NgaCache
 from nga.config import Settings
+from nga.evaluation.eval_runner import (
+    _resolve_default_corpus_dir,
+    extract_result_usage,
+    load_eval_questions,
+    run_single_eval_question,
+)
+from nga.evaluation.grounding import build_corpus_manifest
 from nga.evaluation.report import save_report
-from nga.evaluation.scoring import ScoreResult, score_answer
+from nga.evaluation.scoring import ScoreResult
 from nga.graph.orchestrator import build_orchestrator
 from nga.ingestion.build_graph import load_graph
 from nga.memory.checkpointer import build_checkpointer
 from nga.memory.decision_log import init_decision_log
-from nga.models.answer_schema import (
-    FinalAnswer,
-    parse_final_answer,
-    render_final_answer,
-)
 from nga.providers.factory import make_embeddings
-from nga.rag_agent.rbac import ACCESS_LEVELS
 from nga.tools.tool_factory import make_retrieval_tool, make_sql_tool
 
 # Benchmark requires multi-hop + tool use + structured output → 'standard'
 pytestmark = [pytest.mark.required_tier("standard")]
 
-# ── Fixture: Load questions ────────────────────────────────────────────────────
-
 QUESTIONS_PATH = Path(__file__).parents[2] / "eval-questions" / "questions.json"
 
+_results: list[ScoreResult] = []
+_budget_state: dict[str, Any] = {
+    "tokens": 0,
+    "cost_usd": 0.0,
+    "stopped": False,
+    "reason": None,
+}
 
-def load_questions() -> list[dict[str, Any]]:
-    with open(QUESTIONS_PATH, encoding="utf-8") as f:
-        data = json.load(f)
-    return data["questions"]
 
+def pytest_generate_tests(metafunc):
+    """Parametrize ``question_data`` from the selected ``--suite`` profile."""
+    if "question_data" not in metafunc.fixturenames:
+        return
+    suite = metafunc.config.getoption("--suite")
+    questions = load_eval_questions(str(QUESTIONS_PATH), profile=suite)
+    metafunc.parametrize(
+        "question_data",
+        questions,
+        ids=[q["id"] for q in questions],
+    )
 
-# ── Fixture: Build agent graph ─────────────────────────────────────────────────
 
 @pytest.fixture(scope="session")
 def settings():
@@ -71,7 +84,6 @@ def agent_graph(settings, tmp_path_factory):
     )
     graph_data = load_graph(settings.graph_store_dir)
     sql_tool = make_sql_tool(settings.nga_db_path)
-    # Use engineer-level (3) for eval — full access
     retrieval_tool = make_retrieval_tool(
         store, graph=graph_data, embeddings=embeddings, user_level=3
     )
@@ -79,201 +91,116 @@ def agent_graph(settings, tmp_path_factory):
     return build_orchestrator(settings, checkpointer, sql_tool, retrieval_tool)
 
 
-# ── Judge Fixture ─────────────────────────────────────────────────────────────
+@pytest.fixture(scope="session")
+def eval_cache(settings, cache_mode):
+    if cache_mode != "hot":
+        yield None
+        return
+    cache = NgaCache(settings.cache_eval_db_path, env="eval")
+    cache.reset_metrics()
+    yield cache
+    cache.close()
+
 
 @pytest.fixture(scope="session")
-def active_judge(use_judge, judge_backend, settings: Settings):
-    """Build the active judge based on --judge and --judge-backend flags."""
-    if not use_judge:
+def corpus_manifest():
+    corpus_dir = _resolve_default_corpus_dir(None)
+    if not corpus_dir:
         return None
-    from nga.evaluation.judge import get_judge
-    return get_judge(backend=judge_backend)
-
-
-# ── Run one question ──────────────────────────────────────────────────────────
-
-def run_question(
-    graph,
-    question: str,
-    thread_id: str,
-    user_role: str = "engineer",
-) -> tuple[str, list[str], list[str], dict[str, Any] | None, str | None]:
-    """Run a single question through the agent graph.
-
-    Returns (rendered_answer, tools_called, tool_outputs, token_usage, model_name).
-    """
-    user_level = ACCESS_LEVELS.get(user_role, 3)
-    initial_state = {
-        "messages": [HumanMessage(content=question)],
-        "user_role": user_role,
-        "user_level": user_level,
-    }
-    answer = ""
-    tools_called: list[str] = []
-    tool_outputs: list[str] = []
-    question_parts: list[str] = []
-    captured_token_usage: dict[str, Any] | None = None
-    captured_model_name: str | None = None
-
-    for update in graph.stream(
-        initial_state,
-        config={"configurable": {"thread_id": thread_id}},
-        stream_mode="updates",
-    ):
-        if not isinstance(update, dict):
-            continue
-
-        prepare = update.get("prepare") or {}
-        if isinstance(prepare.get("question_parts"), list):
-            question_parts = prepare["question_parts"]
-        if isinstance(prepare.get("model_route"), dict):
-            captured_model_name = prepare["model_route"].get("model_name")
-
-        tools_update = update.get("tools") or {}
-        messages = tools_update.get("messages") or []
-        for msg in messages:
-            name = getattr(msg, "name", None)
-            if name:
-                tools_called.append(name)
-            content = getattr(msg, "content", "") or ""
-            if content:
-                tool_outputs.append(str(content))
-
-        synthesis = update.get("synthesis") or {}
-        if synthesis:
-            if "token_usage" in synthesis and synthesis["token_usage"]:
-                captured_token_usage = synthesis["token_usage"]
-            elif isinstance(synthesis.get("final_answer"), dict):
-                captured_token_usage = synthesis["final_answer"].get("token_telemetry")
-
-        final_dict = synthesis.get("final_answer")
-        if final_dict:
-            try:
-                final = FinalAnswer.model_validate(final_dict)
-                answer = render_final_answer(final)
-            except Exception:
-                pass
-        if not answer:
-            msgs = synthesis.get("messages") or []
-            if msgs:
-                last = msgs[-1]
-                raw = getattr(last, "content", "") or ""
-                if raw:
-                    answer = render_final_answer(
-                        parse_final_answer(raw, question_parts)
-                    )
-
-    return answer, tools_called, tool_outputs, captured_token_usage, captured_model_name
-
-
-# ── Parametrized test ─────────────────────────────────────────────────────────
-
-ALL_QUESTIONS = load_questions()
-_results: list[ScoreResult] = []
+    return build_corpus_manifest(Path(corpus_dir))
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _save_report_on_finish(settings):
+def _save_report_on_finish(settings, suite_profile, cache_mode):
+    _results.clear()
+    _budget_state.update({"tokens": 0, "cost_usd": 0.0, "stopped": False, "reason": None})
     yield
     if _results:
         md_path, json_path = save_report(
             _results,
             reports_dir="reports/eval",
+            run_label=f"benchmark_{suite_profile}",
+            cache_mode=cache_mode,
             model_name=settings.openrouter_model,
+            suite_profile=suite_profile,
+            budget_stopped=bool(_budget_state["stopped"]),
+            budget_stop_reason=_budget_state["reason"],
         )
-        print(f"\n\nEval report saved:\n  Markdown: {md_path}\n  JSON:     {json_path}")
         passed = sum(1 for r in _results if r.passed)
-        print(f"Pass rate: {passed}/{len(_results)} = {passed/len(_results)*100:.1f}%")
-        tok_results = [r for r in _results if r.token_usage]
-        if tok_results:
-            tot_tokens = sum(r.token_usage.get("totals", {}).get("total_tokens", 0) for r in tok_results)
-            tot_cost = sum(r.token_usage.get("totals", {}).get("total_cost_usd", 0.0) for r in tok_results)
-            tcer_list = [
-                r.token_usage.get("kpis", {}).get("tcer", 0.0)
-                for r in tok_results
-                if "tcer" in r.token_usage.get("kpis", {})
-            ]
-            avg_tcer = sum(tcer_list) / len(tcer_list) if tcer_list else 0.0
-            print(
-                f"Token Consumption KPIs: Total Tokens: {tot_tokens:,} | Total Cost: ${tot_cost:.4f} | "
-                f"Avg TCER: {avg_tcer:.3f} (target <= 0.45)"
-            )
-
-
-@pytest.mark.parametrize(
-    "question_data",
-    ALL_QUESTIONS,
-    ids=[q["id"] for q in ALL_QUESTIONS],
-)
-def test_question(question_data, agent_graph, settings, active_judge):
-    qid = question_data["id"]
-    category = question_data.get("category", "unknown")
-    question = question_data["question"]
-    golden = question_data.get("expected_answer", "")
-    source_docs = question_data.get("source_docs", [])
-    requires_sql = question_data.get("requires_sql", False)
-
-    # Determine expected tools
-    expected_tools: set[str] = set()
-    if requires_sql:
-        expected_tools.add("query_nga_database")
-    if source_docs:
-        expected_tools.add("search_sop_documents")
-
-    thread_id = str(uuid.uuid4())
-    start = time.monotonic()
-    error: str | None = None
-    answer = ""
-    tools_called: list[str] = []
-    tool_outputs: list[str] = []
-    captured_token_usage: dict[str, Any] | None = None
-    captured_model_name: str | None = None
-
-    try:
-        answer, tools_called, tool_outputs, captured_token_usage, captured_model_name = run_question(
-            agent_graph, question, thread_id, user_role="engineer"
+        print(
+            f"\n\nEval report saved ({suite_profile}, cache={cache_mode}, "
+            f"budget_stopped={_budget_state['stopped']}):\n"
+            f"  Markdown: {md_path}\n  JSON:     {json_path}\n"
+            f"Pass rate: {passed}/{len(_results)} = {passed / len(_results) * 100:.1f}%"
         )
-    except Exception as exc:
-        error = str(exc)[:200]
+        if _budget_state["reason"]:
+            print(f"Budget stop reason: {_budget_state['reason']}")
 
-    latency = time.monotonic() - start
 
-    effective_model = captured_model_name or settings.openrouter_model
-
-    result = score_answer(
-        answer=answer,
-        golden=golden,
-        expected_tools=expected_tools,
-        tools_called=tools_called,
-        source_docs=source_docs,
-        question_id=qid,
-        category=category,
-        tool_outputs=tool_outputs,
-        requires_sql=requires_sql,
-        judge=active_judge,
-        latency_s=latency,
-        error=error,
-        token_usage=captured_token_usage,
-        model_name=effective_model,
+def test_question(
+    request,
+    question_data,
+    agent_graph,
+    settings,
+    eval_cache,
+    corpus_manifest,
+    cache_mode,
+    max_tokens_budget,
+    max_cost_usd_budget,
+):
+    qid = question_data["id"]
+    result = run_single_eval_question(
+        agent_graph=agent_graph,
+        question_data=question_data,
+        role="engineer",
+        judge=None,
+        cache=eval_cache,
+        cache_env="eval",
+        corpus_manifest=corpus_manifest,
+        use_deepeval=True,
+        eval_mode="system_one",
+        fallback_to_expected_context=False,
     )
     _results.append(result)
 
-    tok_info = ""
-    if captured_token_usage:
-        tot_tok = captured_token_usage.get("totals", {}).get("total_tokens", 0)
-        tot_cost = captured_token_usage.get("totals", {}).get("total_cost_usd", 0.0)
-        tcer = captured_token_usage.get("kpis", {}).get("tcer", 0.0)
-        tok_info = f" | Tokens: {tot_tok:,} | Cost: ${tot_cost:.5f} | TCER: {tcer:.3f}"
+    q_tokens, q_cost = extract_result_usage(result)
+    _budget_state["tokens"] += q_tokens
+    _budget_state["cost_usd"] += q_cost
 
     print(
-        f"\n[{qid}] {question[:80]}\n"
-        f"  Model: {effective_model}\n"
-        f"  Answer: {answer[:200]}\n"
-        f"  Score: {result.overall_score:.3f} | Passed: {result.passed} "
-        f"| Latency: {latency:.2f}s{tok_info} | Tools: {tools_called}"
+        f"\n[{qid}] {question_data['question'][:80]}\n"
+        f"  Scoring: {result.scoring_mode} | Score: {result.overall_score:.3f} | "
+        f"Passed: {result.passed} | Latency: {result.latency_s:.2f}s | "
+        f"CumTokens: {_budget_state['tokens']:,} | CumCost: ${_budget_state['cost_usd']:.5f} | "
+        f"Tools: {result.tools_called}"
     )
 
-    # Soft assertion: warn on failure, don't hard-fail the test suite
-    # Change to `assert result.passed` for strict mode
-    if not result.passed:
-        pytest.skip(f"[SOFT FAIL] {qid} score={result.overall_score:.3f} < 0.70")
+    if (
+        max_tokens_budget is not None
+        and max_tokens_budget > 0
+        and _budget_state["tokens"] >= max_tokens_budget
+    ):
+        reason = (
+            f"Token budget reached after {len(_results)} questions: "
+            f"{_budget_state['tokens']:,} >= {max_tokens_budget:,}"
+        )
+        _budget_state["stopped"] = True
+        _budget_state["reason"] = reason
+        request.session.shouldstop = reason
+    elif (
+        max_cost_usd_budget is not None
+        and max_cost_usd_budget > 0
+        and _budget_state["cost_usd"] >= max_cost_usd_budget
+    ):
+        reason = (
+            f"Cost budget reached after {len(_results)} questions: "
+            f"${_budget_state['cost_usd']:.6f} >= ${max_cost_usd_budget:.6f}"
+        )
+        _budget_state["stopped"] = True
+        _budget_state["reason"] = reason
+        request.session.shouldstop = reason
+
+    assert result.passed, (
+        f"[{qid}] failed (scoring_mode={result.scoring_mode}, "
+        f"score={result.overall_score:.3f}, checks={result.checks}, error={result.error})"
+    )

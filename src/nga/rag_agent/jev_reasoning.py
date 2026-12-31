@@ -26,10 +26,6 @@ logger = logging.getLogger(__name__)
 JEV_INPUT_PRICE_PER_M = 0.042
 JEV_OUTPUT_PRICE_PER_M = 0.00  # Zero tokens generated
 
-# Default Generative LLM Pricing fallback ($ per 1M tokens) - Claude 3.5 Sonnet / Frontier
-DEFAULT_LLM_INPUT_PRICE_PER_M = 3.00
-DEFAULT_LLM_OUTPUT_PRICE_PER_M = 15.00
-
 
 @dataclass
 class InputGuardResult:
@@ -400,28 +396,60 @@ def calculate_reasoning_token_telemetry(
     jev_input_tokens: int,
     tool_rounds_executed: int,
     early_exit_triggered: bool,
-    llm_input_price_per_m: float = DEFAULT_LLM_INPUT_PRICE_PER_M,
-    llm_output_price_per_m: float = DEFAULT_LLM_OUTPUT_PRICE_PER_M,
+    model_name: str | None = None,
+    llm_input_price_per_m: float | None = None,
+    llm_output_price_per_m: float | None = None,
 ) -> dict[str, Any]:
-    """Calculate token consumption, cost, and counterfactual savings KPIs.
+    """Calculate token consumption, cost, and estimated counterfactual TCER KPIs.
 
-    Compares the active execution against a counterfactual baseline where the
-    query ran to the circuit breaker ceiling (8 rounds) without Jev early exit.
+    Pricing is resolved from explicit per-1M overrides or ``MODEL_REGISTRY`` for the
+    actual invoked ``model_name``. Unknown models are explicitly marked with
+    ``pricing_known=False`` and ``pricing_source="unknown"`` rather than silently
+    billing at a stale fallback rate.
+
+    TCER and fallback savings compare against a heuristic 8-round baseline and are
+    explicitly labeled as estimated counterfactual metrics (not measured A/B deltas).
     """
-    # System Two LLM Cost
-    llm_cost = (
-        (llm_prompt_tokens / 1_000_000.0) * llm_input_price_per_m
-        + (llm_completion_tokens / 1_000_000.0) * llm_output_price_per_m
-    )
+    from enterprise_agent.evaluation.multi_model_eval import get_model_pricing
+
+    if llm_input_price_per_m is not None and llm_output_price_per_m is not None:
+        resolved_in_price: float | None = float(llm_input_price_per_m)
+        resolved_out_price: float | None = float(llm_output_price_per_m)
+        pricing_known = True
+        pricing_source = "explicit_override"
+    else:
+        pricing_entry = get_model_pricing(model_name)
+        if pricing_entry is not None:
+            resolved_in_price = float(pricing_entry["input_price_per_m"])
+            resolved_out_price = float(pricing_entry["output_price_per_m"])
+            pricing_known = True
+            pricing_source = str(pricing_entry.get("pricing_source", "model_registry"))
+        else:
+            resolved_in_price = None
+            resolved_out_price = None
+            pricing_known = False
+            pricing_source = "unknown"
 
     # System One Jev Cost ($0.00 output token cost)
     jev_cost = (jev_input_tokens / 1_000_000.0) * JEV_INPUT_PRICE_PER_M
-
     total_tokens = llm_prompt_tokens + llm_completion_tokens + jev_input_tokens
-    total_cost_usd = round(llm_cost + jev_cost, 6)
 
-    # Counterfactual Fallback Estimate:
-    # If early exit was not triggered, estimate tokens across 6-8 tool rounds
+    # System Two LLM Cost (only calculated when model pricing is known)
+    if pricing_known and resolved_in_price is not None and resolved_out_price is not None:
+        llm_cost: float | None = (
+            (llm_prompt_tokens / 1_000_000.0) * resolved_in_price
+            + (llm_completion_tokens / 1_000_000.0) * resolved_out_price
+        )
+        llm_cost_rounded: float | None = round(llm_cost, 6)
+        total_cost_usd = round(llm_cost + jev_cost, 6)
+    else:
+        llm_cost = None
+        llm_cost_rounded = None
+        # Only known cost component (Jev); System Two LLM cost stays explicitly None.
+        total_cost_usd = round(jev_cost, 6)
+
+    # Estimated Counterfactual Baseline:
+    # Heuristic projection assuming 8 tool rounds when early exit triggered.
     fallback_rounds = 8 if early_exit_triggered else max(tool_rounds_executed, 4)
     multiplier = max(1.0, fallback_rounds / max(tool_rounds_executed, 1))
 
@@ -429,32 +457,42 @@ def calculate_reasoning_token_telemetry(
     est_fallback_out_tokens = int(llm_completion_tokens * multiplier)
     est_fallback_total_tokens = est_fallback_in_tokens + est_fallback_out_tokens
 
-    est_fallback_cost = round(
-        (est_fallback_in_tokens / 1_000_000.0) * llm_input_price_per_m
-        + (est_fallback_out_tokens / 1_000_000.0) * llm_output_price_per_m,
-        6,
-    )
+    # Estimated Counterfactual TCER (not a measured A/B delta)
+    estimated_counterfactual_tcer = round(total_tokens / max(1, est_fallback_total_tokens), 3)
 
-    # Token Consumption Efficiency Ratio (TCER)
-    tcer = round(total_tokens / max(1, est_fallback_total_tokens), 3)
-
-    # Savings percentage
-    cost_savings_pct = (
-        round(((est_fallback_cost - total_cost_usd) / est_fallback_cost) * 100.0, 1)
-        if est_fallback_cost > total_cost_usd
-        else 0.0
-    )
     token_savings_pct = (
         round(((est_fallback_total_tokens - total_tokens) / est_fallback_total_tokens) * 100.0, 1)
         if est_fallback_total_tokens > total_tokens
         else 0.0
     )
 
+    if pricing_known and resolved_in_price is not None and resolved_out_price is not None:
+        est_fallback_cost: float | None = round(
+            (est_fallback_in_tokens / 1_000_000.0) * resolved_in_price
+            + (est_fallback_out_tokens / 1_000_000.0) * resolved_out_price,
+            6,
+        )
+        est_fallback_cost_compat = est_fallback_cost
+        est_cost_savings_pct: float | None = (
+            round(((est_fallback_cost - total_cost_usd) / est_fallback_cost) * 100.0, 1)
+            if est_fallback_cost > total_cost_usd
+            else 0.0
+        )
+        cost_savings_pct_compat = est_cost_savings_pct
+    else:
+        est_fallback_cost = None
+        est_fallback_cost_compat = 0.0
+        est_cost_savings_pct = None
+        cost_savings_pct_compat = 0.0
+
     return {
         "system_two_llm": {
+            "model_name": model_name,
             "prompt_tokens": llm_prompt_tokens,
             "completion_tokens": llm_completion_tokens,
-            "cost_usd": round(llm_cost, 6),
+            "cost_usd": llm_cost_rounded,
+            "pricing_known": pricing_known,
+            "pricing_source": pricing_source,
         },
         "system_one_jev": {
             "eval_calls": jev_calls_count,
@@ -465,15 +503,28 @@ def calculate_reasoning_token_telemetry(
         "totals": {
             "total_tokens": total_tokens,
             "total_cost_usd": total_cost_usd,
+            "known_cost_usd": total_cost_usd,
+            "pricing_known": pricing_known,
+            "pricing_source": pricing_source,
         },
         "kpis": {
-            "tcer": tcer,
+            "estimated_counterfactual_tcer": estimated_counterfactual_tcer,
+            "tcer": estimated_counterfactual_tcer,  # legacy alias for report.py / eval_runner.py / release_gate.py
+            "tcer_basis": "estimated_counterfactual",
+            "tcer_label": "Estimated Counterfactual TCER (heuristic 8-round baseline, not measured A/B delta)",
+            "fallback_rounds_assumption": fallback_rounds,
             "output_token_elimination_rate_pct": 100.0,
             "early_exit_triggered": early_exit_triggered,
             "tool_rounds_executed": tool_rounds_executed,
             "token_savings_pct": token_savings_pct,
-            "cost_savings_pct": cost_savings_pct,
-            "est_fallback_cost_usd": est_fallback_cost,
+            "estimated_counterfactual_token_savings_pct": token_savings_pct,
+            "cost_savings_pct": cost_savings_pct_compat,
+            "estimated_counterfactual_cost_savings_pct": est_cost_savings_pct,
+            "est_fallback_cost_usd": est_fallback_cost_compat,
+            "estimated_counterfactual_cost_usd": est_fallback_cost,
+            "savings_basis": "estimated_counterfactual",
+            "pricing_known": pricing_known,
+            "pricing_source": pricing_source,
         },
     }
 

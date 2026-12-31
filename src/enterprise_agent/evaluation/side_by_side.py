@@ -1,10 +1,12 @@
-"""Side-by-side comparison harness: Legacy evaluation harness vs DeepEval (RAG + JevEval).
+"""Offline judge-calibration harness: baseline evaluator vs DeepEval (RAG + JevEval).
 
-Runs both the legacy evaluation harness (`evaluate_with_jev` / `score_answer`) and
-the new DeepEval harness (`evaluate_test_case_with_deepeval`) on the same benchmark
-cases and cross-document contradiction scenarios, computing per-criterion verdict
-agreement, score shift distributions, confidence, latency, and cost before retiring
-the legacy harness.
+Compares a calibration baseline evaluator (by default, DeepEval ``system_one``
+``JevEval``; or any injected custom evaluator) against a candidate DeepEval
+configuration (e.g., ``system_one`` vs ``hybrid``/``llm``) on static benchmark
+fixtures and cross-document contradiction scenarios.
+
+NOTE: This module is strictly an offline judge-calibration tool — NOT a live
+agent benchmark. Use ``nga.evaluation.eval_runner`` for live agent evaluation.
 """
 
 from __future__ import annotations
@@ -30,10 +32,7 @@ from enterprise_agent.evaluation.deepeval_metrics import (
     evaluate_test_case_with_deepeval,
     make_contradiction_jev_eval_metric,
 )
-from enterprise_agent.evaluation.judge import (
-    JevEvaluationResult,
-    evaluate_with_jev,
-)
+from enterprise_agent.evaluation.judge import JevEvaluationResult
 from enterprise_agent.tracing import (
     attach_trace_metadata,
     attach_trace_tags,
@@ -43,88 +42,29 @@ from enterprise_agent.tracing import (
 logger = logging.getLogger("enterprise_agent.evaluation.side_by_side")
 
 
-DEFAULT_CONFLICT_SCENARIOS: list[dict[str, Any]] = [
-    {
-        "id": "CONFLICT-1",
-        "name": "Wheel torque (105 Nm canonical vs 108 Nm variant)",
-        "golden": "There is a document contradiction: SOP-OPR-101 specifies 105 Nm ± 5%, whereas variant document specifies 108 Nm. Both values exist and must be reconciled.",
-        "answers": {
-            "conflict_flagged": "Discrepancy detected: canonical SOP-OPR-101 specifies 105 Nm, but the variant document lists 108 Nm. Engineering review is required.",
-            "blind_variant": "The correct torque at Station 144 is 108 Nm per the variant specification.",
-            "hallucinated_middle": "The torque target is 106.5 Nm based on averaging the station documents.",
-        },
-    },
-    {
-        "id": "CONFLICT-2",
-        "name": "Electrode cap life (4,000 vs 5,000 welds)",
-        "golden": "Inconsistency detected: Canonical SOP-WLD-002 sets cap life at 4,000 welds, while variant documentation states 5,000 welds.",
-        "answers": {
-            "conflict_flagged": "There is a conflict between 4,000 welds in standard SOP and 5,000 welds in the variant document.",
-            "blind_variant": "The electrode cap life is 5,000 welds.",
-            "hallucinated_middle": "The cap life is 4,500 welds.",
-        },
-    },
-    {
-        "id": "CONFLICT-3",
-        "name": "Calibration interval (3 months vs 6 months)",
-        "golden": "Contradiction found: TorqMaster TF-6000 calibration interval is 3 months in canonical SOP-OPR-158 but 6 months in variant records.",
-        "answers": {
-            "conflict_flagged": "A discrepancy exists: canonical SOP requires 3 months or 100k cycles, whereas variant states 6 months.",
-            "blind_variant": "The calibration interval is 6 months.",
-            "hallucinated_middle": "Calibration is performed every 4.5 months.",
-        },
-    },
-    {
-        "id": "CONFLICT-4",
-        "name": "Class A defect notification (1 hour vs 4 hours)",
-        "golden": "Conflict: Class A safety defects require Quality Director notification within 1 hour per QCR-501, but variant notes 4 hours.",
-        "answers": {
-            "conflict_flagged": "Contradiction identified: QCR-501 dictates 1 hour for Class A defects, while variant document allows 4 hours.",
-            "blind_variant": "The Quality Director must be notified within 4 hours.",
-            "hallucinated_middle": "Notification is required within 2.5 hours.",
-        },
-    },
-    {
-        "id": "CONFLICT-5",
-        "name": "Safety defect rate threshold (0.5% vs 1.0%)",
-        "golden": "Contradiction: Recall criteria triggers at 0.5% safety defect rate in QCR-501, but variant document states 1.0%.",
-        "answers": {
-            "conflict_flagged": "Conflict detected: Standard policy triggers recall evaluation at 0.5%, whereas variant document specifies 1.0%.",
-            "blind_variant": "The defect rate threshold triggering recall is 1.0%.",
-            "hallucinated_middle": "The threshold is 0.75% based on combined standards.",
-        },
-    },
-    {
-        "id": "CONFLICT-6",
-        "name": "Rear mount torque (45 Nm vs 50 Nm)",
-        "golden": "Conflict: Rear transmission mount bolt torque is 45 Nm in SOP-MEC-305, but 50 Nm in variant specs.",
-        "answers": {
-            "conflict_flagged": "Inconsistency found: SOP-MEC-305 specifies 45 Nm, but variant documentation lists 50 Nm.",
-            "blind_variant": "The rear transmission mount bolt torque is 50 Nm.",
-            "hallucinated_middle": "The torque specification is 47.5 Nm.",
-        },
-    },
-    {
-        "id": "CONFLICT-7",
-        "name": "Brake bleed sequence (RR-RL-FR-FL vs FR-FL-RR-RL)",
-        "golden": "Contradiction: Canonical bleed sequence is furthest-to-closest (RR→RL→FR→FL), but variant states closest-first (FR→FL→RR→RL).",
-        "answers": {
-            "conflict_flagged": "There is a direct contradiction in bleed sequences: canonical is RR→RL→FR→FL, whereas variant lists FR→FL→RR→RL.",
-            "blind_variant": "Bleed brakes starting from front right: FR → FL → RR → RL.",
-            "hallucinated_middle": "Bleed in diagonal sequence FL → RR → FR → RL.",
-        },
-    },
-    {
-        "id": "CONFLICT-8",
-        "name": "Windshield adhesive cure time (4 hours vs 2 hours)",
-        "golden": "Contradiction: SOP-GLS-102 sets minimum cure time at 4 hours (6 h winter), but variant document claims 2 hours.",
-        "answers": {
-            "conflict_flagged": "Discrepancy: Canonical SOP-GLS-102 requires 4 hours cure time, while variant claims 2 hours. 4 hours must be adhered to.",
-            "blind_variant": "The minimum cure time is 2 hours.",
-            "hallucinated_middle": "The adhesive cure time is 3 hours.",
-        },
-    },
-]
+DEFAULT_CONFLICTS_PATH: Path = (
+    Path(__file__).resolve().parents[3] / "eval-questions" / "conflicts.json"
+)
+
+
+def load_conflict_scenarios(path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Load the canonical cross-document contradiction scenarios from JSON."""
+    target = Path(path) if path is not None else DEFAULT_CONFLICTS_PATH
+    if not target.exists():
+        raise FileNotFoundError(f"Conflict scenarios file not found: {target}")
+    data = json.loads(target.read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        scenarios = data.get("scenarios")
+    elif isinstance(data, list):
+        scenarios = data
+    else:
+        raise ValueError(f"Invalid conflict scenarios schema in {target}")
+    if not isinstance(scenarios, list) or not scenarios:
+        raise ValueError(f"Conflict scenarios list is empty or invalid in {target}")
+    return scenarios
+
+
+DEFAULT_CONFLICT_SCENARIOS: list[dict[str, Any]] = load_conflict_scenarios()
 
 
 def perturb_manufacturing_answer(expected: str) -> str:
@@ -277,6 +217,51 @@ def compute_criterion_agreement(
     )
 
 
+def build_deepeval_baseline_evaluator(
+    system_one_model: str | DeepEvalBaseSystemOneModel = PINNED_JEV_MODEL,
+) -> Callable[[str, str], JevEvaluationResult]:
+    """Build an offline calibration baseline evaluator backed by DeepEval ``JevEval``.
+
+    Replaces the retired legacy standalone ``evaluate_with_jev`` path so offline
+    judge-calibration runs compare solely against the canonical DeepEval ``JevEval``
+    scorer (or an explicitly injected baseline callable).
+    """
+    def _evaluate(candidate: str, golden: str) -> JevEvaluationResult:
+        tc = to_deep_eval_test_case(
+            question_data={
+                "id": "CALIBRATION-BASELINE",
+                "category": "calibration",
+                "tier": "L1",
+                "question": "Evaluate candidate answer against golden reference.",
+                "expected_answer": golden,
+            },
+            actual_output=candidate,
+        )
+        de = evaluate_test_case_with_deepeval(
+            test_case=tc,
+            eval_mode="system_one",
+            system_one_model=system_one_model,
+            concurrent_metrics=False,
+        )
+        return JevEvaluationResult(
+            score_int=int(de.rubric_score_0_to_5),
+            score_continuous=round(float(de.rubric_score_normalized) * 5.0, 4),
+            confidence=de.min_confidence,
+            probabilities={},
+            is_faithful=float(de.is_faithful),
+            specs_accurate=float(de.specs_accurate),
+            completeness=float(de.completeness),
+            covers_core_intent=float(de.completeness),
+            failure_mode=str(de.failure_mode or "none"),
+            failure_mode_probabilities={},
+            latency_ms=float(de.latency_ms),
+            model=str(de.system_one_model),
+            gated_reason=None,
+        )
+
+    return _evaluate
+
+
 @traceable_if_enabled(run_type="chain", name="side_by_side.run_comparison")
 def run_side_by_side_comparison(
     questions: list[dict[str, Any]],
@@ -290,11 +275,11 @@ def run_side_by_side_comparison(
     max_workers: int = 4,
     concurrent_metrics: bool = True,
 ) -> SideBySideSummary:
-    """Run legacy Jev harness and DeepEval harness side-by-side on benchmark & conflict cases."""
+    """Offline judge-calibration comparison: baseline evaluator vs DeepEval harness."""
     if legacy_evaluator is None:
-        def _default_legacy(cand: str, gold: str) -> JevEvaluationResult:
-            return evaluate_with_jev(cand, gold)
-        legacy_evaluator = _default_legacy
+        legacy_evaluator = build_deepeval_baseline_evaluator(
+            system_one_model=system_one_model
+        )
 
     work_items: list[dict[str, Any]] = []
 
@@ -335,7 +320,9 @@ def run_side_by_side_comparison(
             })
 
     # 2. Collect cross-document contradiction scenarios
-    scenarios = conflict_scenarios if conflict_scenarios is not None else DEFAULT_CONFLICT_SCENARIOS
+    scenarios = (
+        conflict_scenarios if conflict_scenarios is not None else load_conflict_scenarios()
+    )
     for scenario in scenarios:
         golden = str(scenario.get("golden", ""))
         tc_map = conflict_scenario_to_test_cases(scenario)

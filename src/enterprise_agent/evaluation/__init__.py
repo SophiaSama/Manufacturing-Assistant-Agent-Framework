@@ -28,7 +28,6 @@ from enterprise_agent.evaluation.grounding import (
 )
 from enterprise_agent.evaluation.judge import (
     JevEvaluationResult,
-    evaluate_with_jev,
 )
 from enterprise_agent.evaluation.release_gate import (
     ReleaseGateResult,
@@ -72,9 +71,8 @@ __all__ = [
     "make_manufacturing_jev_eval_metric",
     "make_contradiction_jev_eval_metric",
     "PINNED_JEV_MODEL",
-    # Judges
+    # Judges / Calibration Helpers
     "JevEvaluationResult",
-    "evaluate_with_jev",
     # Side-by-Side
     "CriterionAgreement",
     "SideBySideCaseComparison",

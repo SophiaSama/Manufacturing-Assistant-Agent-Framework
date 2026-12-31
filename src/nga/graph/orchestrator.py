@@ -716,6 +716,8 @@ def _make_synthesis_node(settings: Settings):
 
         early_exit = tool_rounds < MAX_TOOL_CALL_ROUNDS and not _tool_loop_detected(messages)
         jev_calls = (3 if contradiction_dict else (2 if fact_grounding else 1)) if _tool_evidence_ran(messages) else 0
+        route = state.get("model_route") or {}
+        invoked_model = route.get("model_name") or settings.openrouter_model
         token_telemetry = calculate_reasoning_token_telemetry(
             llm_prompt_tokens=prompt_tokens,
             llm_completion_tokens=completion_tokens,
@@ -723,6 +725,7 @@ def _make_synthesis_node(settings: Settings):
             jev_input_tokens=min(3600, max(300, (len(answer_text) // 4) * max(1, jev_calls))),
             tool_rounds_executed=tool_rounds,
             early_exit_triggered=early_exit,
+            model_name=invoked_model,
         )
 
         attach_token_telemetry(token_telemetry)

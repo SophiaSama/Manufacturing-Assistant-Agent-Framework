@@ -2105,7 +2105,7 @@ ${escapeHTML(ans.answer || "Answer grounded in plant SOPs and database verificat
           <div class="metric-card">
             <span class="metric-card-label">Benchmark Status</span>
             <span class="metric-card-value">Not Run Yet</span>
-            <span class="metric-card-delta">Run scripts/full_suite_judge_comparison.py to generate</span>
+            <span class="metric-card-delta">Run scripts/side_by_side_eval.py (offline calibration) to generate</span>
           </div>
         `;
       }

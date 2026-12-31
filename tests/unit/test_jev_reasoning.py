@@ -124,7 +124,7 @@ def test_sufficiency_with_mocked_jev_incomplete():
 
 
 def test_token_telemetry_calculation():
-    """Test Token Consumption & Cost Telemetry KPIs (TCER, zero output tokens, cost savings)."""
+    """Test Token Consumption & Cost Telemetry KPIs using active model pricing."""
     telemetry = calculate_reasoning_token_telemetry(
         llm_prompt_tokens=2400,
         llm_completion_tokens=400,
@@ -132,18 +132,56 @@ def test_token_telemetry_calculation():
         jev_input_tokens=800,
         tool_rounds_executed=2,
         early_exit_triggered=True,
+        model_name="deepseek/deepseek-v4.1-flash",
     )
 
     # 1. Output tokens for Jev must be strictly 0
     assert telemetry["system_one_jev"]["output_tokens"] == 0
     assert telemetry["kpis"]["output_token_elimination_rate_pct"] == 100.0
 
-    # 2. TCER must be favorable (< 0.50) when early exit saved 6 rounds
-    assert telemetry["kpis"]["tcer"] < 0.50
+    # 2. Pricing resolved from active MODEL_REGISTRY
+    assert telemetry["system_two_llm"]["model_name"] == "deepseek/deepseek-v4.1-flash"
+    assert telemetry["system_two_llm"]["pricing_known"] is True
+    assert telemetry["system_two_llm"]["pricing_source"] == "openrouter_list_approx"
+    # 2400 * $0.05/1M + 400 * $0.24/1M = 0.00012 + 0.000096 = 0.000216
+    assert telemetry["system_two_llm"]["cost_usd"] == 0.000216
 
-    # 3. Cost savings % must be positive
-    assert telemetry["kpis"]["cost_savings_pct"] > 50.0
+    # 3. Estimated counterfactual TCER labeled explicitly and < 0.50 on early exit
+    assert telemetry["kpis"]["tcer_basis"] == "estimated_counterfactual"
+    assert "Estimated Counterfactual TCER" in telemetry["kpis"]["tcer_label"]
+    assert telemetry["kpis"]["estimated_counterfactual_tcer"] < 0.50
+    assert telemetry["kpis"]["tcer"] == telemetry["kpis"]["estimated_counterfactual_tcer"]
+
+    # 4. Cost savings % must be positive and explicitly marked estimated counterfactual
+    assert telemetry["kpis"]["savings_basis"] == "estimated_counterfactual"
+    assert telemetry["kpis"]["estimated_counterfactual_cost_savings_pct"] > 50.0
+    assert telemetry["kpis"]["cost_savings_pct"] == telemetry["kpis"]["estimated_counterfactual_cost_savings_pct"]
     assert telemetry["kpis"]["early_exit_triggered"] is True
+
+
+def test_token_telemetry_unknown_model_pricing():
+    """Unknown or omitted models must flag unknown pricing instead of billing at Claude 3.5 rates."""
+    telemetry = calculate_reasoning_token_telemetry(
+        llm_prompt_tokens=2400,
+        llm_completion_tokens=400,
+        jev_calls_count=2,
+        jev_input_tokens=800,
+        tool_rounds_executed=2,
+        early_exit_triggered=True,
+        model_name="unknown/custom-model",
+    )
+
+    assert telemetry["system_two_llm"]["pricing_known"] is False
+    assert telemetry["system_two_llm"]["pricing_source"] == "unknown"
+    assert telemetry["system_two_llm"]["cost_usd"] is None
+    assert telemetry["totals"]["pricing_known"] is False
+    assert telemetry["totals"]["pricing_source"] == "unknown"
+    # Total reflects only known Jev cost (800 * $0.042/1M = 0.000034)
+    assert telemetry["totals"]["total_cost_usd"] == telemetry["system_one_jev"]["cost_usd"]
+    assert telemetry["kpis"]["pricing_known"] is False
+    assert telemetry["kpis"]["estimated_counterfactual_cost_usd"] is None
+    assert telemetry["kpis"]["estimated_counterfactual_cost_savings_pct"] is None
+    assert telemetry["kpis"]["tcer_basis"] == "estimated_counterfactual"
 
 
 def test_route_after_agent_layer1_circuit_breaker():

@@ -1,8 +1,11 @@
-"""Evaluation judges for Enterprise Agent.
+"""Evaluation judges and shared rubric/error helpers for Enterprise Agent.
 
-Supports both:
-1. TypeSafe AI Jev Judge (System One calibrated scoring, sub-50ms, non-generative)
-2. Classical LLM-as-a-judge (generative text completion)
+DeepEval ``JevEval`` (via ``enterprise_agent.evaluation.deepeval_metrics``) is the
+single canonical Jev scoring implementation. The legacy standalone
+``evaluate_with_jev`` / ``make_jev_judge`` functions have been retired.
+This module retains shared judge exception/error helpers, manufacturing rubric
+definitions, diagnostic result types, and the classical generative LLM-as-a-judge
+helper for offline calibration.
 """
 
 from __future__ import annotations
@@ -10,7 +13,6 @@ from __future__ import annotations
 import logging
 import os
 import re
-import time
 from dataclasses import asdict, dataclass
 from typing import Any, Callable
 
@@ -188,172 +190,6 @@ class JevScore(int):
         return obj
 
 
-def make_jev_judge(
-    client: Any | None = None,
-    use_rounding: bool = True,
-    apply_safety_gating: bool = True,
-    raise_on_api_error: bool = True,
-) -> Callable[[str, str], int]:
-    """Create a Jev-powered judge that returns a JevScore."""
-    if client is None:
-        api_key = (os.getenv("TYPESAFE_API_KEY") or "").strip()
-        if not api_key:
-            err_msg = "TYPESAFE_API_KEY is not set or empty. Jev judge evaluation cannot proceed."
-            logger.error(err_msg)
-            if raise_on_api_error:
-                raise JevJudgeAPIError(err_msg, status_code=401)
-        from typesafe_sdk import TypeSafeClient
-
-        client = TypeSafeClient(model=os.getenv("RERANK_MODEL", "jev-1.13.0"))
-
-    def judge(candidate: str, golden: str) -> JevScore:
-        try:
-            diag = evaluate_with_jev(
-                candidate=candidate,
-                golden=golden,
-                client=client,
-                apply_safety_gating=apply_safety_gating,
-                use_rounding=use_rounding,
-                raise_on_api_error=raise_on_api_error,
-            )
-            return JevScore(diag.score_int, diagnostics=diag)
-        except Exception as e:
-            is_err, status_code, msg = is_api_error(e)
-            if is_err:
-                logger.error("Jev judge API error (status=%s): %s", status_code, msg)
-                if raise_on_api_error:
-                    raise JevJudgeAPIError(
-                        f"Jev judge API error (status={status_code}): {msg}",
-                        status_code=status_code,
-                        original_error=e,
-                    ) from e
-            logger.warning("Jev judge evaluation failed: %s", e)
-            return JevScore(0, diagnostics=None)
-
-    judge.model_name = os.getenv("RERANK_MODEL", "jev-1.13.0")
-    return judge
-
-
-def evaluate_with_jev(
-    candidate: str,
-    golden: str,
-    client: Any | None = None,
-    apply_safety_gating: bool = True,
-    use_rounding: bool = True,
-    raise_on_api_error: bool = True,
-    model: str = PINNED_JEV_MODEL,
-) -> JevEvaluationResult:
-    """Full diagnostic evaluation using TypeSafe parallel questions fan-out."""
-    target_model = model or os.getenv("RERANK_MODEL", PINNED_JEV_MODEL)
-    if client is None:
-        api_key = (os.getenv("TYPESAFE_API_KEY") or "").strip()
-        if not api_key:
-            err_msg = "TYPESAFE_API_KEY is not set or empty. Jev judge evaluation cannot proceed."
-            logger.error(err_msg)
-            if raise_on_api_error:
-                raise JevJudgeAPIError(err_msg, status_code=401)
-        from typesafe_sdk import TypeSafeClient
-
-        client = TypeSafeClient(model=target_model)
-
-    from typesafe_sdk import Choice, Noul, Score
-
-    state = f"[GOLDEN REFERENCE ANSWER]:\n{golden}\n\n[CANDIDATE ANSWER TO EVALUATE]:\n{candidate}"
-    questions = {
-        "score": Score(
-            instructions=MANUFACTURING_JUDGE_INSTRUCTIONS,
-            criteria=MANUFACTURING_JUDGE_CRITERIA,
-        ),
-        "is_faithful": Noul(
-            instructions="Does the candidate answer contain zero hallucinated specs, values, or non-existent document references?"
-        ),
-        "specs_accurate": Noul(
-            instructions="Are all numerical figures, torque specs, pressures, dimensions, and tolerance ranges strictly accurate according to the golden reference?"
-        ),
-        "completeness": Noul(
-            instructions="Does the candidate answer address all core questions, steps, and prerequisites covered in the golden reference?"
-        ),
-        "failure_mode": Choice(
-            instructions="If the candidate answer is defective or incomplete, what is the primary failure mode?",
-            criteria=FAILURE_MODE_CRITERIA,
-        ),
-    }
-
-    t0 = time.perf_counter()
-    try:
-        kwargs: dict[str, Any] = {"state": state, "questions": questions}
-        if target_model:
-            import inspect
-            sig = inspect.signature(client.system_one)
-            if "model" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-                kwargs["model"] = target_model
-        res = client.system_one(**kwargs)
-    except Exception as e:
-
-
-        is_err, status_code, msg = is_api_error(e)
-        if is_err:
-            logger.error("Jev evaluation API error (status=%s): %s", status_code, msg)
-            if raise_on_api_error:
-                raise JevJudgeAPIError(
-                    f"Jev evaluation API error (status={status_code}): {msg}",
-                    status_code=status_code,
-                    original_error=e,
-                ) from e
-        raise
-    latency_ms = (time.perf_counter() - t0) * 1000
-
-    answers = getattr(res, "answers", {})
-    score_ans = answers.get("score")
-    faithful_ans = answers.get("is_faithful")
-    specs_ans = answers.get("specs_accurate")
-    comp_ans = answers.get("completeness")
-    failure_ans = answers.get("failure_mode")
-
-    raw_score = getattr(score_ans, "score", 0.0) if score_ans else 0.0
-    score_val = round(raw_score) if use_rounding else int(raw_score)
-    score_val = max(0, min(5, score_val))
-
-    faith_prob = getattr(faithful_ans, "noul", 1.0) if faithful_ans else 1.0
-    specs_prob = getattr(specs_ans, "noul", 1.0) if specs_ans else 1.0
-    comp_prob = getattr(comp_ans, "noul", 1.0) if comp_ans else 1.0
-    failure_choice = getattr(failure_ans, "choice", "none") if failure_ans else "none"
-    failure_probs = getattr(failure_ans, "probabilities", {}) if failure_ans else {}
-
-    gated_reason = None
-    if apply_safety_gating:
-        if faith_prob < 0.3 or failure_choice == "hallucinated_reference":
-            if score_val > 1:
-                gated_reason = (
-                    f"Clamped from {score_val} to 1 due to severe hallucination "
-                    f"(faith={faith_prob:.2f}, failure_mode={failure_choice})"
-                )
-                score_val = 1
-        elif specs_prob < 0.3 or failure_choice == "inaccurate_specs":
-            if score_val > 2:
-                gated_reason = (
-                    f"Clamped from {score_val} to 2 due to inaccurate specifications "
-                    f"(specs_acc={specs_prob:.2f}, failure_mode={failure_choice})"
-                )
-                score_val = 2
-
-    return JevEvaluationResult(
-        score_int=score_val,
-        score_continuous=raw_score,
-        confidence=getattr(score_ans, "confidence", None) if score_ans else None,
-        probabilities=getattr(score_ans, "probabilities", {}) if score_ans else {},
-        is_faithful=faith_prob,
-        specs_accurate=specs_prob,
-        completeness=comp_prob,
-        covers_core_intent=comp_prob,
-        failure_mode=failure_choice,
-        failure_mode_probabilities=failure_probs,
-        latency_ms=latency_ms,
-        model=getattr(res, "model", "jev"),
-        gated_reason=gated_reason,
-    )
-
-
 def make_llm_judge(
     settings: Any | None = None,
     llm: Any | None = None,
@@ -413,13 +249,25 @@ def make_llm_judge(
     return judge
 
 
-def get_judge(backend: str = "auto") -> Callable[[str, str], int]:
-    """Factory to get the appropriate judge backend."""
-    has_typesafe = bool(os.getenv("TYPESAFE_API_KEY"))
+def get_judge(backend: str = "llm") -> Callable[[str, str], int]:
+    """Factory to get a classical judge backend.
 
-    if backend == "jev" or (backend == "auto" and has_typesafe):
-        logger.info("Using TypeSafe Jev Judge for evaluation.")
-        return make_jev_judge()
-    
+    The legacy standalone Jev judge has been retired; use DeepEval ``JevEval``
+    via ``enterprise_agent.evaluation.deepeval_metrics`` (the default in
+    ``nga.evaluation.eval_runner``).
+    """
+    if backend == "jev":
+        raise NotImplementedError(
+            "The legacy standalone Jev judge (make_jev_judge / evaluate_with_jev) "
+            "has been retired. Use DeepEval JevEval via "
+            "enterprise_agent.evaluation.deepeval_metrics (eval_runner default)."
+        )
+
+    if backend == "auto" and os.getenv("TYPESAFE_API_KEY"):
+        logger.warning(
+            "Legacy standalone Jev judge is retired; use eval_runner with DeepEval "
+            "JevEval (eval_mode='system_one'). Returning classical LLM-as-a-judge."
+        )
+
     logger.info("Using LLM-as-a-judge for evaluation.")
     return make_llm_judge()

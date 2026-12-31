@@ -1,7 +1,6 @@
 # Python
 __pycache__/
 *.py[cod]
-*.pyo
 *.pyd
 .Python
 *.so
@@ -16,7 +15,6 @@ env/
 
 # Environment / secrets
 .env
-.env.local
 .env*.local
 
 # Node
@@ -36,15 +34,13 @@ reports/
 TEST_REVIEW_SUMMARY.md
 tests/labs/
 
-#Cache
+# Cache / test artifacts
 .pytest_cache/
 .ruff_cache/
+:memory:.ses
 
-# SDK
-node_modules/
-.env.local
+# SDK / local agent files
 AGENTS.md
 .agents/plugins/headroom/mcp_config.json
 .agents/plugins/headroom/plugin.json
-
 .agents/teamwork

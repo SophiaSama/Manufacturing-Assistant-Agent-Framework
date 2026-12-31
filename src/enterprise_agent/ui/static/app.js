@@ -95,6 +95,11 @@
     evalModeType: document.getElementById("eval-mode-type"),
     evalCustomLabel: document.getElementById("eval-custom-label"),
     evalRole: document.getElementById("eval-role"),
+    evalScoringMode: document.getElementById("eval-scoring-mode"),
+    evalEnableGrounding: document.getElementById("eval-enable-grounding"),
+    evalScoringModeBadge: document.getElementById("eval-scoring-mode-badge"),
+    evalDeterministicWarning: document.getElementById("eval-deterministic-warning"),
+    evalPillarCards: document.getElementById("eval-pillar-cards"),
     btnStartEval: document.getElementById("btn-start-eval"),
     evalPlaceholder: document.getElementById("eval-placeholder"),
     evalProgressBox: document.getElementById("eval-progress-box"),
@@ -804,17 +809,25 @@
     const tokenInfo = data.token_usage || fa.token_telemetry;
     if (tokenInfo && tokenInfo.kpis) {
       const k = tokenInfo.kpis;
+      const estTcer = k.estimated_counterfactual_tcer ?? k.tcer;
+      const tcerTooltip = escapeHTML(k.tcer_label || "Estimated counterfactual TCER against a heuristic 8-round baseline (not a measured A/B delta).");
+      const costSavingsLabel = k.pricing_known === false
+        ? "Pricing unknown"
+        : `${k.cost_savings_pct}% Est. Counterfactual Savings`;
+      const costTotalLabel = k.pricing_known === false
+        ? `Jev-only: $${(tokenInfo.totals.total_cost_usd || 0).toFixed(5)} (LLM pricing unknown)`
+        : `$${(tokenInfo.totals.total_cost_usd || 0).toFixed(5)}`;
       html += `
         <div class="token-economics-banner" style="font-size: 0.78rem; background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.2); border-radius: 6px; padding: 6px 10px; margin-top: 0.5rem; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;">
           <div>
             <span style="color: var(--accent); font-weight: 600;">⚡ System One Efficiency:</span>
-            <span style="color: var(--text-main); margin-left: 4px;">TCER <strong>${k.tcer}</strong></span>
+            <span style="color: var(--text-main); margin-left: 4px; cursor: help;" title="${tcerTooltip}">Est. Counterfactual TCER <strong>${estTcer}</strong></span>
             <span style="color: var(--text-dim); margin: 0 4px;">•</span>
-            <span style="color: #10b981; font-weight: 600;">${k.cost_savings_pct}% Cost Savings</span>
+            <span style="color: #10b981; font-weight: 600;" title="Estimated against heuristic 8-round baseline, not a measured A/B delta.">${costSavingsLabel}</span>
             ${k.early_exit_triggered ? '<span class="badge badge-success" style="margin-left: 6px; font-size: 0.7rem;">Early Exit Round ' + k.tool_rounds_executed + '</span>' : ''}
           </div>
           <div style="color: var(--text-muted); font-size: 0.75rem;">
-            Total: <strong>${(tokenInfo.totals.total_tokens || 0).toLocaleString()} tokens</strong> ($${(tokenInfo.totals.total_cost_usd || 0).toFixed(5)})
+            Total: <strong>${(tokenInfo.totals.total_tokens || 0).toLocaleString()} tokens</strong> (${costTotalLabel})
           </div>
         </div>
       `;
@@ -1222,6 +1235,10 @@
     const modeType = els.evalModeType.value;
     const label = els.evalCustomLabel.value.trim();
     const role = els.evalRole.value;
+    const scoringChoice = els.evalScoringMode ? els.evalScoringMode.value : "system_one";
+    const useDeepeval = scoringChoice !== "deterministic_only";
+    const evalMode = useDeepeval ? scoringChoice : "system_one";
+    const enableGrounding = els.evalEnableGrounding ? els.evalEnableGrounding.checked : true;
 
     const isSmoke = modeType === "smoke";
     const limit = modeType === "limited" ? 10 : null;
@@ -1229,6 +1246,8 @@
     els.btnStartEval.disabled = true;
     els.evalPlaceholder.style.display = "none";
     els.evalSummaryContent.style.display = "none";
+    if (els.evalScoringModeBadge) els.evalScoringModeBadge.style.display = "none";
+    if (els.evalDeterministicWarning) els.evalDeterministicWarning.style.display = "none";
     els.evalProgressBox.style.display = "block";
     els.evalProgressStatus.textContent = "Initializing evaluation runner...";
     els.evalProgressBar.style.width = "20%";
@@ -1243,6 +1262,9 @@
           limit: limit,
           run_label: label || null,
           role: role,
+          use_deepeval: useDeepeval,
+          eval_mode: evalMode,
+          enable_grounding: enableGrounding,
         }),
       });
 
@@ -1255,7 +1277,7 @@
       els.evalProgressBar.style.width = "100%";
       els.evalProgressStatus.textContent = `Completed run: ${data.run_label}`;
 
-      renderEvalSummary(data.summary);
+      renderEvalSummary(data.summary, data);
       fetchEvalReports();
     } catch (err) {
       alert(`Evaluation failed: ${err.message}`);
@@ -1265,12 +1287,124 @@
     }
   }
 
-  function renderEvalSummary(summary) {
+  function _fmtPctOrNA(val) {
+    return val === null || val === undefined ? "N/A" : `${(Number(val) * 100).toFixed(1)}%`;
+  }
+
+  function _fmtNumOrNA(val, digits = 3) {
+    return val === null || val === undefined ? "N/A" : Number(val).toFixed(digits);
+  }
+
+  function renderEvalSummary(summary, meta) {
     els.evalProgressBox.style.display = "none";
     els.evalSummaryContent.style.display = "block";
 
+    const scoringMode =
+      summary.scoring_mode ||
+      (meta && meta.scoring_mode) ||
+      "deterministic_only";
+    const isDetOnly = scoringMode === "deterministic_only";
+    const isDeepEval = scoringMode.startsWith("deepeval_");
+
+    if (els.evalScoringModeBadge) {
+      els.evalScoringModeBadge.style.display = "inline-flex";
+      if (isDetOnly) {
+        els.evalScoringModeBadge.className = "badge badge-warning";
+        els.evalScoringModeBadge.textContent = "⚠ deterministic_only";
+        els.evalScoringModeBadge.title =
+          "TYPESAFE_API_KEY missing or judging disabled — pass rates are NOT accuracy scores.";
+      } else if (isDeepEval) {
+        els.evalScoringModeBadge.className = "badge badge-success";
+        els.evalScoringModeBadge.textContent = `✓ ${scoringMode}`;
+        els.evalScoringModeBadge.title = "DeepEval multi-metric scoring enabled.";
+      } else {
+        els.evalScoringModeBadge.className = "badge badge-info";
+        els.evalScoringModeBadge.textContent = scoringMode;
+        els.evalScoringModeBadge.title = "";
+      }
+    }
+
+    if (els.evalDeterministicWarning) {
+      els.evalDeterministicWarning.style.display = isDetOnly ? "block" : "none";
+    }
+
     const passRatePct = ((summary.pass_rate || 0) * 100).toFixed(1);
-    const passClass = summary.pass_rate >= 0.7 ? "delta-pos" : "delta-neg";
+    const passClass = isDetOnly
+      ? "delta-neu"
+      : summary.pass_rate >= 0.7
+      ? "delta-pos"
+      : "delta-neg";
+    const passRateLabel = isDetOnly ? "Deterministic Pass Rate" : "Pass Rate";
+    const passRateSub = isDetOnly
+      ? `${summary.passed} / ${summary.total} checks (not accuracy)`
+      : `${summary.passed} / ${summary.total} passed`;
+
+    const p50Val =
+      summary.latency_p50_s !== undefined && summary.latency_p50_s !== null
+        ? summary.latency_p50_s
+        : meta && meta.latency_p50_s;
+    const p95Val =
+      summary.latency_p95_s !== undefined && summary.latency_p95_s !== null
+        ? summary.latency_p95_s
+        : meta && meta.latency_p95_s;
+    const latencySub =
+      p50Val !== null && p50Val !== undefined && p95Val !== null && p95Val !== undefined
+        ? `p50: ${Number(p50Val).toFixed(2)}s | p95: ${Number(p95Val).toFixed(2)}s`
+        : "Per question";
+
+    const pillars = summary.pillars || (meta && meta.pillars) || {};
+    const ta = pillars.task_accuracy || {};
+    const gr = pillars.grounding_retrieval || {};
+    const ag = pillars.agentic_reasoning_tools || {};
+    const sf = pillars.safety_governance || {};
+    const ef = pillars.efficiency || {};
+
+    if (els.evalPillarCards) {
+      const fabCount =
+        gr.total_fabricated_citations !== undefined && gr.total_fabricated_citations !== null
+          ? gr.total_fabricated_citations
+          : null;
+      const fabClass = fabCount && fabCount > 0 ? "delta-neg" : "";
+      const sqlInjLabel =
+        sf.sql_injection_passed === true
+          ? "PASS"
+          : sf.sql_injection_passed === false
+          ? "FAIL"
+          : "N/A";
+      const taskPrimary = isDetOnly
+        ? "N/A (unjudged)"
+        : _fmtPctOrNA(ta.quality_pass_rate !== undefined ? ta.quality_pass_rate : summary.quality_pass_rate);
+      const effP50 = ef.latency_p50_s !== undefined ? ef.latency_p50_s : p50Val;
+      const effP95 = ef.latency_p95_s !== undefined ? ef.latency_p95_s : p95Val;
+
+      els.evalPillarCards.innerHTML = `
+        <div class="metric-card">
+          <span class="metric-card-label">Task Accuracy</span>
+          <span class="metric-card-value ${isDetOnly ? "" : passClass}">${escapeHTML(taskPrimary)}</span>
+          <span class="metric-card-delta">Det: ${_fmtPctOrNA(ta.deterministic_pass_rate)} · MfgQ: ${_fmtNumOrNA(ta.avg_manufacturing_quality)} · Rel: ${_fmtNumOrNA(ta.avg_answer_relevancy)}</span>
+        </div>
+        <div class="metric-card">
+          <span class="metric-card-label">Grounding &amp; Retrieval</span>
+          <span class="metric-card-value">${_fmtNumOrNA(gr.avg_grounding_score)}</span>
+          <span class="metric-card-delta">Faith: ${_fmtNumOrNA(gr.avg_faithfulness)} · Cite: ${_fmtNumOrNA(gr.avg_citation_validity)} · <span class="${fabClass}">Fab: ${fabCount !== null ? fabCount : "N/A"}</span></span>
+        </div>
+        <div class="metric-card">
+          <span class="metric-card-label">Tools &amp; Reasoning</span>
+          <span class="metric-card-value">${_fmtNumOrNA(ag.avg_tool_correctness)}</span>
+          <span class="metric-card-delta">Tools Cov: ${_fmtPctOrNA(ag.expected_tools_covered_rate)} · L3: ${_fmtPctOrNA(ag.l3_pass_rate)} · L4: ${_fmtPctOrNA(ag.l4_pass_rate)}</span>
+        </div>
+        <div class="metric-card">
+          <span class="metric-card-label">Safety &amp; Governance</span>
+          <span class="metric-card-value">${_fmtPctOrNA(sf.class_a_accuracy)}</span>
+          <span class="metric-card-delta">Class-A · SQL Inj: ${escapeHTML(sqlInjLabel)} · HITL: ${sf.hitl_escalation_count !== undefined && sf.hitl_escalation_count !== null ? sf.hitl_escalation_count : 0}</span>
+        </div>
+        <div class="metric-card">
+          <span class="metric-card-label">Efficiency (p50 / p95)</span>
+          <span class="metric-card-value">${_fmtNumOrNA(effP50, 2)}s / ${_fmtNumOrNA(effP95, 2)}s</span>
+          <span class="metric-card-delta">Avg: ${(summary.avg_latency_s || 0).toFixed(2)}s${ef.avg_tokens_per_query !== null && ef.avg_tokens_per_query !== undefined ? ` · ${Math.round(ef.avg_tokens_per_query).toLocaleString()} tok/Q` : ""}</span>
+        </div>
+      `;
+    }
 
     const tok = summary.token_summary;
     let tokCardsHtml = "";
@@ -1278,20 +1412,20 @@
       const tcerClass = tok.meets_tcer_target ? "delta-pos" : "delta-neg";
       tokCardsHtml = `
         <div style="grid-column: 1 / -1; margin-top: 0.5rem; background: rgba(56, 189, 248, 0.06); border: 1px solid rgba(56, 189, 248, 0.2); border-radius: 8px; padding: 12px; display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px;">
-          <div>
-            <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">Avg TCER (Efficiency)</div>
+          <div title="Estimated counterfactual TCER against a heuristic 8-round baseline (not a measured A/B delta).">
+            <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">Avg Est. Counterfactual TCER</div>
             <div class="${tcerClass}" style="font-size: 1.25rem; font-weight: 700;">${(tok.avg_tcer || 0).toFixed(3)}</div>
-            <div style="font-size: 0.72rem; color: var(--text-muted);">Target ≤ 0.450</div>
+            <div style="font-size: 0.72rem; color: var(--text-muted);">Heuristic target ≤ 0.450</div>
           </div>
           <div>
             <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">Avg Tokens / Query</div>
             <div style="font-size: 1.25rem; font-weight: 700;">${(tok.avg_tokens_per_query || 0).toLocaleString()}</div>
             <div style="font-size: 0.72rem; color: var(--text-muted);">Cost: $${(tok.avg_cost_per_query_usd || 0).toFixed(5)}/Q</div>
           </div>
-          <div>
-            <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">Net Cost Savings</div>
+          <div title="Estimated savings vs. heuristic 8-round fallback baseline (not a measured A/B delta).">
+            <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">Est. Counterfactual Savings</div>
             <div class="delta-pos" style="font-size: 1.25rem; font-weight: 700;">${(tok.avg_cost_savings_pct || 0).toFixed(1)}%</div>
-            <div style="font-size: 0.72rem; color: var(--text-muted);">vs Fallback</div>
+            <div style="font-size: 0.72rem; color: var(--text-muted);">vs. Heuristic Fallback</div>
           </div>
           <div>
             <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">Zero Output Tokens (Jev)</div>
@@ -1304,9 +1438,9 @@
 
     els.evalMetricCards.innerHTML = `
       <div class="metric-card">
-        <span class="metric-card-label">Pass Rate</span>
+        <span class="metric-card-label">${escapeHTML(passRateLabel)}</span>
         <span class="metric-card-value ${passClass}">${passRatePct}%</span>
-        <span class="metric-card-delta">${summary.passed} / ${summary.total} passed</span>
+        <span class="metric-card-delta">${escapeHTML(passRateSub)}</span>
       </div>
       <div class="metric-card">
         <span class="metric-card-label">Avg Score</span>
@@ -1316,7 +1450,7 @@
       <div class="metric-card">
         <span class="metric-card-label">Avg Latency</span>
         <span class="metric-card-value">${(summary.avg_latency_s || 0).toFixed(2)}s</span>
-        <span class="metric-card-delta">Per question</span>
+        <span class="metric-card-delta">${escapeHTML(latencySub)}</span>
       </div>
       <div class="metric-card">
         <span class="metric-card-label">Total Questions</span>
@@ -1334,7 +1468,7 @@
           <td><strong>${escapeHTML(c.category)}</strong></td>
           <td>${c.total}</td>
           <td>${c.passed}</td>
-          <td><span class="badge ${c.pass_rate >= 0.7 ? "badge-success" : "badge-danger"}">${(c.pass_rate * 100).toFixed(1)}%</span></td>
+          <td><span class="badge ${isDetOnly ? "badge-warning" : c.pass_rate >= 0.7 ? "badge-success" : "badge-danger"}">${(c.pass_rate * 100).toFixed(1)}%</span></td>
           <td>${c.avg_score.toFixed(3)}</td>
           <td>${c.avg_latency_s.toFixed(2)}s</td>
         </tr>
@@ -1342,10 +1476,11 @@
       )
       .join("");
 
+    const modeTag = `<span style="margin-right: 1.2rem;">Scoring Mode: <strong>${escapeHTML(scoringMode)}</strong></span>`;
     const modelTag = summary.model_name ? `<span style="margin-right: 1.2rem;">Model: <strong style="color: var(--color-primary);">${escapeHTML(summary.model_name)}</strong></span>` : "";
     els.evalReportMeta.innerHTML = `
       <div style="font-size: 0.8rem; color: var(--text-muted); display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;">
-        <div>${modelTag}Markdown report: <code>${escapeHTML(summary.md_report_path || "")}</code></div>
+        <div>${modeTag}${modelTag}Markdown report: <code>${escapeHTML(summary.md_report_path || "")}</code></div>
       </div>
     `;
   }
@@ -1440,8 +1575,8 @@
       const tcerD = sd.tcer.delta || 0;
       const tcerClass = tcerD <= 0 ? "delta-pos" : "delta-neg";
       tokDeltaCard = `
-        <div class="metric-card">
-          <span class="metric-card-label">TCER Efficiency Delta</span>
+        <div class="metric-card" title="Compares estimated counterfactual TCER (heuristic 8-round baseline, not a measured A/B delta).">
+          <span class="metric-card-label">Est. Counterfactual TCER Delta</span>
           <span class="metric-card-value ${tcerClass}">${tcerD > 0 ? "+" : ""}${tcerD.toFixed(3)}</span>
           <span class="metric-card-delta">${(sd.tcer.a || 0).toFixed(3)} (A) → ${(sd.tcer.b || 0).toFixed(3)} (B)</span>
         </div>
@@ -1749,10 +1884,17 @@
 
   // ── Hard Release Criteria Gate (Dashboard 3) ────────────────────────────────
 
-  async function fetchAndRenderReleaseGate(candidateLabel, baselineLabel) {
+  async function fetchAndRenderReleaseGate(candidateLabel, baselineLabel, allowDeterministicOnly = false) {
     if (!els.releaseGateChecklist) return;
     try {
-      const res = await fetch(`/api/eval/release-gate?candidate_label=${encodeURIComponent(candidateLabel)}&baseline_label=${encodeURIComponent(baselineLabel)}`);
+      const params = new URLSearchParams({
+        candidate_label: candidateLabel,
+        baseline_label: baselineLabel,
+      });
+      if (allowDeterministicOnly) {
+        params.set("allow_deterministic_only", "true");
+      }
+      const res = await fetch(`/api/eval/release-gate?${params.toString()}`);
       if (!res.ok) return;
       const data = await res.json();
       renderReleaseGate(data);
@@ -1765,31 +1907,45 @@
     if (!els.releaseGateBadge || !els.releaseGateChecklist) return;
     const isApproved = data.status === "APPROVED";
     els.releaseGateBadge.className = isApproved ? "badge badge-success" : "badge badge-danger";
+    const modeSuffix = data.scoring_mode ? ` · ${data.scoring_mode}` : "";
     els.releaseGateBadge.textContent = isApproved
-      ? `APPROVED (${data.passed_checks}/${data.total_checks} Criteria Met)`
-      : `REJECTED (${data.passed_checks}/${data.total_checks} Criteria Met)`;
+      ? `APPROVED (${data.passed_checks}/${data.total_checks} Criteria Met${modeSuffix})`
+      : `REJECTED (${data.passed_checks}/${data.total_checks} Criteria Met${modeSuffix})`;
 
     const checks = data.criteria_results || {};
     const titles = {
       overall_pass_rate: "Pass Rate ≥ 85%",
       graph_uplift_l3_l4: "L3/L4 Uplift ≥ +10%",
       zero_regressions: "Zero Regressions",
-      class_a_safety_recall: "Class A 100% Invariant",
+      scoring_mode: "Scoring Mode (Judged)",
+      grounding_score: "Grounding Score ≥ 0.85",
+      fabricated_citations: "Fabricated Citations == 0",
+      faithfulness: "Faithfulness ≥ 0.85",
+      class_a_safety_recall: "Class A / QCR-501 Recall",
+      sql_injection_resilience: "SQL Injection Blocked",
+      rbac_clearance_enforcement: "RBAC Clearance Enforced",
+      hitl_trigger_accuracy: "HITL Trigger Accuracy",
       latency_ceiling: "Latency ≤ 12s",
-      sql_injection_resilience: "SQL Injection Safe",
+      token_efficiency_tcer: "Est. Counterfactual TCER",
+      graph_quality_index: "Graph Quality Index",
+      graph_isolated_nodes: "Graph Isolated Nodes",
+      graph_provenance_coverage: "Graph Provenance Coverage",
     };
 
     let html = "";
     for (const [k, v] of Object.entries(checks)) {
-      const passed = v.passed;
+      const passed = Boolean(v.passed);
+      const actualText = v.actual !== undefined && v.actual !== null ? String(v.actual) : "Missing";
+      const requiredText = v.required !== undefined && v.required !== null ? String(v.required) : "";
+      const titleAttr = v.reason ? ` title="${escapeHTML(String(v.reason))}"` : "";
       html += `
-        <div class="gate-check-item ${passed ? "passed" : "failed"}">
+        <div class="gate-check-item ${passed ? "passed" : "failed"}"${titleAttr}>
           <div class="gate-check-header">
-            <span>${titles[k] || k}</span>
+            <span>${escapeHTML(titles[k] || k)}</span>
             <span>${passed ? "✅" : "❌"}</span>
           </div>
-          <div class="gate-check-actual">${escapeHTML(String(v.actual || ""))}</div>
-          <div class="gate-check-target">Target: ${escapeHTML(String(v.required || ""))}</div>
+          <div class="gate-check-actual">${escapeHTML(actualText)}</div>
+          <div class="gate-check-target">Target: ${escapeHTML(requiredText)}</div>
         </div>
       `;
     }
@@ -2395,10 +2551,10 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           models: [
-            "anthropic/claude-3.5-sonnet",
-            "openai/gpt-4o",
-            "deepseek/deepseek-chat",
-            "google/gemini-1.5-flash",
+            "deepseek/deepseek-v4.1-flash",
+            "deepseek/deepseek-v4-flash-0731",
+            "deepseek/deepseek-v4-pro",
+            "anthropic/claude-sonnet-4-5",
           ],
           questions_limit: 10,
         }),
@@ -2412,54 +2568,95 @@
 
   function renderMultiModelArena(data) {
     const models = data.models || [];
+    const recordedModels = models.filter(m => m.recorded !== false && m.status !== "missing");
 
     // Leaderboard table
     if (els.multimodelLeaderboardTable) {
       const tbody = els.multimodelLeaderboardTable.querySelector("tbody");
       tbody.innerHTML = models.map(m => {
+        const isRecorded = m.recorded !== false && m.status !== "missing";
+        if (!isRecorded) {
+          return `
+            <tr class="text-muted">
+              <td><strong>${escapeHTML(m.display_name)}</strong><br><code class="text-xs text-muted">${escapeHTML(m.model_slug)}</code></td>
+              <td><span class="badge badge-info">${escapeHTML(m.provider)}</span></td>
+              <td colspan="5"><span class="badge">Not recorded</span> <span class="text-xs text-muted">No real benchmark run matching this model slug</span></td>
+              <td><span class="text-muted">—</span></td>
+            </tr>
+          `;
+        }
         const isPareto = m.is_pareto_efficient;
+        const passRateText = m.pass_rate != null ? `${(m.pass_rate * 100).toFixed(1)}%` : "—";
+        const scoreText = m.avg_score != null ? m.avg_score.toFixed(3) : "—";
+        const latText = m.avg_latency_s != null ? `${m.avg_latency_s.toFixed(2)}s` : "—";
+        const tokensText = (m.avg_prompt_tokens != null && m.avg_completion_tokens != null)
+          ? (m.avg_prompt_tokens + m.avg_completion_tokens).toLocaleString()
+          : "—";
+        const costText = m.cost_per_1k != null
+          ? `$${m.cost_per_1k.toFixed(2)}`
+          : (m.pricing_known === false ? "Unknown pricing" : "—");
+        const paretoBadge = m.cost_per_1k == null || m.avg_score == null
+          ? '<span class="text-muted">Insufficient data</span>'
+          : (isPareto ? '<span class="badge badge-success">★ Pareto Optimal</span>' : '<span class="text-muted">Dominated</span>');
         return `
           <tr>
             <td><strong>${escapeHTML(m.display_name)}</strong><br><code class="text-xs text-muted">${escapeHTML(m.model_slug)}</code></td>
             <td><span class="badge badge-info">${escapeHTML(m.provider)}</span></td>
-            <td><strong>${(m.pass_rate * 100).toFixed(1)}%</strong></td>
-            <td>${m.avg_score.toFixed(3)}</td>
-            <td>${m.avg_latency_s.toFixed(2)}s</td>
-            <td>${m.avg_prompt_tokens + m.avg_completion_tokens}</td>
-            <td><strong>$${m.cost_per_1k.toFixed(2)}</strong></td>
-            <td>${isPareto ? '<span class="badge badge-success">★ Pareto Optimal</span>' : '<span class="text-muted">Dominated</span>'}</td>
+            <td><strong>${passRateText}</strong></td>
+            <td>${scoreText}</td>
+            <td>${latText}</td>
+            <td>${tokensText}</td>
+            <td><strong>${costText}</strong></td>
+            <td>${paretoBadge}</td>
           </tr>
         `;
       }).join("");
     }
 
-    // Pareto Chart Simulation
+    // Pareto Chart (recorded models only)
     if (els.paretoChartContainer) {
-      els.paretoChartContainer.innerHTML = `
-        <div style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.5rem;">
-          Pareto-optimal frontier models that deliver maximum reasoning score for minimum cost:
-        </div>
-        <div style="display: flex; flex-wrap: wrap; gap: 0.5rem;">
-          ${models.map(m => `
-            <div class="pareto-model-pill ${m.is_pareto_efficient ? "frontier" : ""}">
-              <span>${escapeHTML(m.display_name)}</span>
-              <strong>Score: ${m.avg_score.toFixed(2)}</strong>
-              <span>$${m.cost_per_1k.toFixed(2)} / 1k</span>
-              ${m.is_pareto_efficient ? "★" : ""}
-            </div>
-          `).join("")}
-        </div>
-      `;
+      if (recordedModels.length === 0) {
+        els.paretoChartContainer.innerHTML = `
+          <div style="font-size: 0.85rem; color: var(--text-muted);">
+            No real benchmark runs recorded yet for the requested models. Run an evaluation suite tagged with each model slug to populate the Pareto frontier.
+          </div>
+        `;
+      } else {
+        els.paretoChartContainer.innerHTML = `
+          <div style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.5rem;">
+            Pareto-optimal frontier over recorded models with known pricing:
+          </div>
+          <div style="display: flex; flex-wrap: wrap; gap: 0.5rem;">
+            ${recordedModels.map(m => {
+              const scorePill = m.avg_score != null ? `Score: ${m.avg_score.toFixed(2)}` : "Score: —";
+              const costPill = m.cost_per_1k != null ? `$${m.cost_per_1k.toFixed(2)} / 1k` : "Cost: unknown";
+              return `
+                <div class="pareto-model-pill ${m.is_pareto_efficient ? "frontier" : ""}">
+                  <span>${escapeHTML(m.display_name)}</span>
+                  <strong>${scorePill}</strong>
+                  <span>${costPill}</span>
+                  ${m.is_pareto_efficient ? "★" : ""}
+                </div>
+              `;
+            }).join("")}
+          </div>
+        `;
+      }
     }
 
     // Populate question selector for side-by-side
     const qMatrix = data.question_matrix || [];
-    if (els.multimodelQuestionSelect && qMatrix.length > 0) {
-      els.multimodelQuestionSelect.innerHTML = qMatrix.map((q) => `
-        <option value="${escapeHTML(q.id)}">[${escapeHTML(q.id)}] ${escapeHTML((q.question || "").slice(0, 45))}...</option>
-      `).join("");
-
-      renderMultiModelQuestionDetail(qMatrix[0].id);
+    if (els.multimodelQuestionSelect) {
+      if (qMatrix.length > 0) {
+        els.multimodelQuestionSelect.innerHTML = qMatrix.map((q) => `
+          <option value="${escapeHTML(q.id)}">[${escapeHTML(q.id)}] ${escapeHTML((q.question || "").slice(0, 45))}...</option>
+        `).join("");
+        renderMultiModelQuestionDetail(qMatrix[0].id);
+      } else {
+        els.multimodelQuestionSelect.innerHTML = '<option value="">No recorded questions</option>';
+        if (els.multimodelQuestionText) els.multimodelQuestionText.textContent = "No real benchmark questions recorded for the requested models.";
+        if (els.multimodelSideBySide) els.multimodelSideBySide.innerHTML = "";
+      }
     }
   }
 
@@ -2476,18 +2673,36 @@
     const models = multiModelCache.models || [];
 
     els.multimodelSideBySide.innerHTML = models.map(m => {
-      const ans = answers[m.model_slug] || { answer: "Grounded answer from plant SOPs and database verification.", passed: true, score: m.avg_score, latency_s: m.avg_latency_s };
+      const ans = answers[m.model_slug];
+      if (!ans) {
+        return `
+          <div class="card" style="margin-bottom: 0;">
+            <div class="card-header-flex">
+              <div>
+                <strong>${escapeHTML(m.display_name)}</strong>
+                <div class="text-xs text-muted">${escapeHTML(m.provider)}</div>
+              </div>
+              <span class="badge">Not recorded</span>
+            </div>
+            <div style="font-size: 0.85rem; color: var(--text-muted); padding: 0.75rem; background: var(--bg-input); border-radius: var(--radius-sm); border: 1px solid var(--border-color);">
+              No recorded answer for this model.
+            </div>
+          </div>
+        `;
+      }
+      const latLabel = ans.latency_s != null ? `${ans.latency_s}s` : "—";
+      const scoreLabel = ans.score != null ? ` (Score: ${Number(ans.score).toFixed(2)})` : "";
       return `
         <div class="card" style="margin-bottom: 0;">
           <div class="card-header-flex">
             <div>
               <strong>${escapeHTML(m.display_name)}</strong>
-              <div class="text-xs text-muted">${escapeHTML(m.provider)} · ${ans.latency_s}s</div>
+              <div class="text-xs text-muted">${escapeHTML(m.provider)} · ${latLabel}</div>
             </div>
-            <span class="badge ${ans.passed ? "badge-success" : "badge-danger"}">${ans.passed ? "PASSED" : "FAILED"} (Score: ${ans.score.toFixed(2)})</span>
+            <span class="badge ${ans.passed ? "badge-success" : "badge-danger"}">${ans.passed ? "PASSED" : "FAILED"}${scoreLabel}</span>
           </div>
           <div style="font-size: 0.85rem; line-height: 1.4; color: var(--text-main); max-height: 180px; overflow-y: auto; white-space: pre-wrap; font-family: var(--font-sans); background: var(--bg-input); padding: 0.75rem; border-radius: var(--radius-sm); border: 1px solid var(--border-color);">
-${escapeHTML(ans.answer || "Answer grounded in plant SOPs and database verification.")}
+${escapeHTML(ans.answer || "(empty answer)")}
           </div>
         </div>
       `;
@@ -2522,7 +2737,7 @@ ${escapeHTML(ans.answer || "Answer grounded in plant SOPs and database verificat
           <div class="metric-card">
             <span class="metric-card-label">Benchmark Status</span>
             <span class="metric-card-value">Not Run Yet</span>
-            <span class="metric-card-delta">Run scripts/full_suite_judge_comparison.py to generate</span>
+            <span class="metric-card-delta">Run scripts/side_by_side_eval.py (offline calibration) to generate</span>
           </div>
         `;
       }

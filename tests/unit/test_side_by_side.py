@@ -7,15 +7,30 @@ import json
 from nga.evaluation.deepeval_metrics import DeepEvalCaseResult
 from nga.evaluation.judge import JevEvaluationResult
 from nga.evaluation.side_by_side import (
+    DEFAULT_CONFLICT_SCENARIOS,
+    DEFAULT_CONFLICTS_PATH,
     CriterionAgreement,
     SideBySideSummary,
     compute_criterion_agreement,
     format_side_by_side_markdown,
+    load_conflict_scenarios,
     perturb_manufacturing_answer,
     run_side_by_side_comparison,
     save_side_by_side_report,
 )
 from tests.unit.test_deepeval_metrics import MockDeterministicSystemOneModel
+
+
+def test_load_conflict_scenarios_matches_default():
+    assert DEFAULT_CONFLICTS_PATH.exists()
+    loaded = load_conflict_scenarios()
+    assert len(loaded) == 8
+    assert loaded == DEFAULT_CONFLICT_SCENARIOS
+    for scenario in loaded:
+        assert {"id", "name", "golden", "answers"}.issubset(scenario.keys())
+        assert {"conflict_flagged", "blind_variant", "hallucinated_middle"}.issubset(
+            scenario["answers"].keys()
+        )
 
 
 def test_perturb_manufacturing_answer_corrupts_number():

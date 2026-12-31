@@ -70,6 +70,34 @@ def pytest_addoption(parser):
         default=False,
         help="Run a runtime model probe to confirm/upgrade the capability tier",
     )
+    parser.addoption(
+        "--suite",
+        action="store",
+        default="core",
+        choices=["smoke", "core", "full"],
+        help="Benchmark suite profile: smoke (8Q), core (24Q, default), or full (85Q)",
+    )
+    parser.addoption(
+        "--cache-mode",
+        action="store",
+        default="cold",
+        choices=["cold", "hot"],
+        help="Evaluation cache mode: 'cold' (default) or 'hot'",
+    )
+    parser.addoption(
+        "--max-tokens",
+        action="store",
+        type=int,
+        default=None,
+        help="Optional hard token budget circuit breaker for benchmark runs",
+    )
+    parser.addoption(
+        "--max-cost-usd",
+        action="store",
+        type=float,
+        default=None,
+        help="Optional hard USD cost budget circuit breaker for benchmark runs",
+    )
 
 
 def pytest_configure(config):
@@ -134,6 +162,26 @@ def use_judge(request):
 @pytest.fixture(scope="session")
 def judge_backend(request):
     return request.config.getoption("--judge-backend")
+
+
+@pytest.fixture(scope="session")
+def suite_profile(request):
+    return request.config.getoption("--suite")
+
+
+@pytest.fixture(scope="session")
+def cache_mode(request):
+    return request.config.getoption("--cache-mode")
+
+
+@pytest.fixture(scope="session")
+def max_tokens_budget(request):
+    return request.config.getoption("--max-tokens")
+
+
+@pytest.fixture(scope="session")
+def max_cost_usd_budget(request):
+    return request.config.getoption("--max-cost-usd")
 
 
 @pytest.fixture(scope="session")

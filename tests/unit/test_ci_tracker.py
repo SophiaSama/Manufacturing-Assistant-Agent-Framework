@@ -330,3 +330,203 @@ def test_record_eval_run_tracks_model_and_token_summary():
         assert entry_2["delta_from_previous"]["tcer_delta"] == -0.07
         assert entry_2["delta_from_previous"]["cost_per_query_delta"] == -0.0007
 
+
+def test_record_eval_run_tracks_deepeval_grounding_and_latency_percentiles():
+    """Verify ci_tracker persists scoring_mode, DeepEval averages, grounding, fabricated citations, and p50/p95."""
+    import xml.etree.ElementTree as ET
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        hist_file = str(Path(tmpdir) / "history.json")
+
+        report_1 = {
+            "run_label": "de_run_1",
+            "scoring_mode": "deepeval_system_one",
+            "latency_p50_s": 1.2,
+            "latency_p95_s": 2.8,
+            "deepeval_summary": {
+                "avg_faithfulness": 0.85,
+                "avg_answer_relevancy": 0.80,
+                "avg_contextual_precision": 0.78,
+                "avg_contextual_recall": 0.82,
+                "avg_manufacturing_quality": 0.81,
+                "avg_tool_correctness": 0.90,
+            },
+            "grounding_summary": {
+                "avg_grounding_score": 0.88,
+                "avg_citation_validity": 0.91,
+                "avg_provenance": 0.86,
+                "total_fabricated_citations": 1,
+            },
+            "pillars": {
+                "task_accuracy": {
+                    "quality_pass_rate": 0.80,
+                    "deterministic_pass_rate": 0.90,
+                    "avg_manufacturing_quality": 0.81,
+                    "avg_answer_relevancy": 0.80,
+                },
+                "grounding_retrieval": {
+                    "avg_grounding_score": 0.88,
+                    "avg_citation_validity": 0.91,
+                    "total_fabricated_citations": 1,
+                    "avg_faithfulness": 0.85,
+                    "avg_contextual_precision": 0.78,
+                    "avg_contextual_recall": 0.82,
+                },
+                "agentic_reasoning_tools": {
+                    "avg_tool_correctness": 0.90,
+                    "expected_tools_covered_rate": 0.95,
+                },
+                "safety_governance": {
+                    "class_a_accuracy": 1.0,
+                    "sql_injection_passed": True,
+                    "hitl_escalation_count": 2,
+                },
+                "efficiency": {
+                    "latency_p50_s": 1.2,
+                    "latency_p95_s": 2.8,
+                    "avg_latency_s": 1.5,
+                },
+            },
+            "summary": {
+                "total": 10,
+                "passed": 8,
+                "pass_rate": 0.80,
+                "deterministic_pass_rate": 0.90,
+                "quality_pass_rate": 0.80,
+                "avg_score": 0.82,
+                "avg_latency_s": 1.5,
+                "by_category": [],
+            },
+        }
+        report_2 = {
+            **report_1,
+            "run_label": "de_run_2",
+            "latency_p50_s": 1.0,
+            "latency_p95_s": 2.3,
+            "deepeval_summary": {
+                **report_1["deepeval_summary"],
+                "avg_faithfulness": 0.92,
+                "avg_manufacturing_quality": 0.88,
+            },
+            "grounding_summary": {
+                **report_1["grounding_summary"],
+                "avg_grounding_score": 0.94,
+                "total_fabricated_citations": 0,
+            },
+            "summary": {
+                **report_1["summary"],
+                "passed": 9,
+                "pass_rate": 0.90,
+                "avg_score": 0.89,
+                "avg_latency_s": 1.3,
+            },
+        }
+
+        meta_1 = {
+            "commit_sha": "1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa",
+            "short_sha": "1111aaa",
+            "branch": "main",
+            "author": "Alice",
+            "commit_message": "baseline deepeval",
+            "timestamp": "2026-12-30T10:00:00Z",
+        }
+        meta_2 = {
+            "commit_sha": "2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb",
+            "short_sha": "2222bbb",
+            "branch": "main",
+            "author": "Bob",
+            "commit_message": "improve grounding",
+            "timestamp": "2026-12-31T10:00:00Z",
+        }
+
+        entry_1 = record_eval_run(report_1, history_file=hist_file, custom_git_meta=meta_1)
+        entry_2 = record_eval_run(report_2, history_file=hist_file, custom_git_meta=meta_2)
+
+        assert entry_1["scoring_mode"] == "deepeval_system_one"
+        assert entry_1["latency_p50_s"] == 1.2
+        assert entry_1["latency_p95_s"] == 2.8
+        assert entry_1["grounding_summary"]["total_fabricated_citations"] == 1
+        assert entry_2["deepeval_summary"]["avg_faithfulness"] == 0.92
+        assert entry_2["grounding_summary"]["total_fabricated_citations"] == 0
+        assert entry_2["delta_from_previous"]["faithfulness_delta"] == 0.07
+        assert entry_2["delta_from_previous"]["manufacturing_quality_delta"] == 0.07
+        assert entry_2["delta_from_previous"]["grounding_score_delta"] == 0.06
+        assert entry_2["delta_from_previous"]["latency_p95_delta"] == -0.5
+
+        series = get_trend_series(hist_file)
+        assert series["scoring_modes"] == ["deepeval_system_one", "deepeval_system_one"]
+        assert series["faithfulness"] == [0.85, 0.92]
+        assert series["answer_relevancy"] == [0.8, 0.8]
+        assert series["contextual_precision"] == [0.78, 0.78]
+        assert series["contextual_recall"] == [0.82, 0.82]
+        assert series["manufacturing_quality"] == [0.81, 0.88]
+        assert series["tool_correctness"] == [0.9, 0.9]
+        assert series["grounding_scores"] == [0.88, 0.94]
+        assert series["fabricated_citations"] == [1, 0]
+        assert series["latency_p50_s"] == [1.2, 1.0]
+        assert series["latency_p95_s"] == [2.8, 2.3]
+
+        svg = generate_svg_trend_chart(hist_file)
+        ET.fromstring(svg)  # Validate well-formed XML
+        assert "mode: deepeval_system_one" in svg
+        assert "Faithfulness: 0.920" in svg
+        assert "Mfg Quality: 0.880" in svg
+        assert "Grounding: 0.940" in svg
+        assert "Fab. Cites: 0" in svg
+        assert "p50/p95: 1.00s / 2.30s" in svg
+
+        md = generate_ci_markdown_summary(entry_2)
+        assert "`deepeval_system_one`" in md
+        assert "5-Pillar Scorecard" in md
+        assert "DeepEval RAG & Quality Metrics" in md
+        assert "Latency p50 / p95" in md
+        assert "1.00s / 2.30s" in md
+        assert "Retrieval Grounding" in md
+
+
+def test_deterministic_only_warning_in_ci_summary_and_svg():
+    """Verify deterministic_only runs surface clear warnings and never report quality pass rates."""
+    import xml.etree.ElementTree as ET
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        hist_file = str(Path(tmpdir) / "history.json")
+        report = {
+            "run_label": "det_only_run",
+            "scoring_mode": "deterministic_only",
+            "latency_p50_s": 0.8,
+            "latency_p95_s": 1.4,
+            "summary": {
+                "total": 6,
+                "passed": 6,
+                "pass_rate": 1.0,
+                "deterministic_pass_rate": 1.0,
+                "quality_pass_rate": 1.0,  # Should be cleared in deterministic_only
+                "scoring_mode": "deterministic_only",
+                "avg_score": 1.0,
+                "avg_latency_s": 0.9,
+                "by_category": [],
+            },
+        }
+        meta = {
+            "commit_sha": "deadbeef1234567890",
+            "short_sha": "deadbee",
+            "branch": "main",
+            "author": "CI",
+            "commit_message": "run without TYPESAFE_API_KEY",
+            "timestamp": "2026-12-31T12:00:00Z",
+        }
+        entry = record_eval_run(report, history_file=hist_file, custom_git_meta=meta)
+        assert entry["scoring_mode"] == "deterministic_only"
+        assert entry["summary"]["quality_pass_rate"] is None
+
+        svg = generate_svg_trend_chart(hist_file)
+        ET.fromstring(svg)
+        assert "deterministic_only (no judge)" in svg
+
+        md = generate_ci_markdown_summary(entry)
+        assert "WARNING" in md
+        assert "deterministic_only" in md
+        assert "TYPESAFE_API_KEY" in md
+        assert "Deterministic Pass Rate" in md
+        assert "not** accuracy scores" in md
+
