@@ -67,38 +67,47 @@ The repository contains:
 ## 📐 System Architecture
 
 ```mermaid
-graph TD
+flowchart TD
     User(["User Prompt"]) --> UI["Web Dashboard / CLI"]
-    UI --> DomainRouter{"Domain Pack Loader"}
-    DomainRouter -- "pack.yaml" --> Config["Domain Configuration & RBAC Policy"]
-    
-    Config --> Orchestrator["LangGraph State Machine"]
-    
-    subgraph Execution Pipeline
-        Orchestrator --> Prep["prepare: Normalization, Jev Route & Episodic Memory Recall"]
-        Prep --> Agt["agent: History Compression + System Two Reasoning (CoT)"]
+    UI --> DomainRouter{"Domain Pack Loader (pack.yaml)"}
+
+    DomainRouter -- "Generic Packs (e.g. Banking)" --> GPrep["prepare: Extract Question Parts"]
+    subgraph Generic["Generic Enterprise Agent (enterprise_agent)"]
+        GPrep --> GAgt["agent: System Two LLM"]
+        GAgt --> GRouter{"should_continue (Rounds < 8)"}
+        GRouter -- "Tools Requested" --> GTools["tools: SQL + Vector + Jev Reranker"]
+        GTools --> GAgt
+        GRouter -- "Done / Limit" --> GSynth["synthesis: Parse FinalAnswer & Governance Gate"]
+        GSynth --> GHITL["hitl: Policy Gate & decisions_log"]
+        GHITL --> GEnd(["END"])
+    end
+
+    DomainRouter -- "Flagship NGA Manufacturing" --> Prep["prepare: Input Guard, Jev Model Route, Fan-out & Episodic Recall"]
+    subgraph NGA["NGA Manufacturing Orchestrator (nga)"]
+        Prep --> PrepRoute{"Input Guard Allowed?"}
+        PrepRoute -- "Blocked" --> GuardRej["guard_rejection: Safety / Off-Topic Rejection"]
+        GuardRej --> HITL
+
+        PrepRoute -- "Allowed" --> Agt["agent: Headroom History Compression (protect_recent=2) + System Two CoT"]
         Agt --> Router{"_route_after_agent: Stop Gate & Circuit Breaker"}
-        
+
         Router -- "Tool Call Requested & Rounds < 8" --> Tools["tools: ToolNode Execution"]
         Tools -- "SQL Query" --> SQLTool["SQL Engine: SQLGlot AST Validation & L2 Cache"]
-        Tools -- "Doc Search" --> HybridRetr["Hybrid Retrieval: Vector Store + GraphRAG + L1 Cache"]
+        Tools -- "Doc Search" --> HybridRetr["Hybrid Retrieval: Vector + GraphRAG + L1 Cache"]
         HybridRetr --> JevRerank["System One Reranker: TypeSafe Jev (Choice)"]
-        
-        SQLTool --> HeadroomCompress["Headroom Compression: r=0.7 + SHA-256 Hash Marker"]
-        JevRerank --> HeadroomCompress
-        Tools -- "Verbatim Check" --> RetrieveRaw["retrieve_uncompressed_evidence(hash): 100% Exact Recovery"]
-        
-        HeadroomCompress --> Agt
+        Tools -- "Optional Verbatim Check" --> RetrieveRaw["retrieve_uncompressed_evidence (when headroom_mgr injected)"]
+
+        SQLTool --> Agt
+        JevRerank --> Agt
         RetrieveRaw --> Agt
-        
-        Router -- "Circuit Breaker Tripped OR Jev Sufficiency Met OR No Tools" --> Synth["synthesis: Structured FinalAnswer & Class A Hazard Detection"]
-        Synth --> Grounding["grounding: Citation Provenance & Jev Fact Verification"]
-        Grounding --> HITL["hitl: Action Verb Interceptor & Governance Queue"]
+
+        Router -- "Circuit Breaker / Jev Sufficiency / No Tools" --> Synth["synthesis: FinalAnswer, Class A Hazard, Inline Jev Contradiction & Fact-Groundedness"]
+        Synth --> HITL["hitl: Action Verb Interceptor & decisions_log"]
         HITL -. "Dual-Write Approved Resolution" .-> EpisodicMem[("Headroom Episodic Memory")]
+        HITL --> Output(["END: Rendered Answer, Hazard Banners & Audit Trail"])
     end
-    
+
     EpisodicMem -. "Recall Past Incidents" .-> Prep
-    HITL --> Output(["Rendered Answer, Hazard Banners & Audit Trail"])
 ```
 
 ---
@@ -150,14 +159,14 @@ Industrial manufacturing workflows frequently trigger multi-hop reasoning chains
 The framework integrates **Headroom AI (`headroom-ai`)** using an explicit node-level context optimization pattern (**Approach B**) coupled with episodic semantic memory (`src/enterprise_agent/compression/` and `src/enterprise_agent/memory/`, with `src/nga/` backward-compatibility shims):
 
 ### 1. Dual-Scope Context Compression
-- **Tool Payload Compression**: When tools (`query_nga_database`, `query_banking_database`, `search_sop_documents`) return outputs exceeding the threshold (`min_tokens=250`), Headroom compresses the textual payload targeting ratio $r=0.7$ (a conservative 30% reduction calibrated to protect technical parameters, part numbers, and error codes).
-- **Multi-Turn History Compression**: Prior to invoking the System Two LLM in `agent_node`, prior conversation turns are compressed with `protect_recent=2`, preserving immediate operational context while eliminating context bloat from earlier turns.
+- **Multi-Turn History Compression (Active by Default in NGA)**: Prior to invoking the System Two LLM in NGA's `agent` node (`HEADROOM_COMPRESSION_ENABLED=true`), prior conversation turns are compressed with `protect_recent=2`, preserving immediate operational context while eliminating context bloat from earlier turns.
+- **Tool Payload Compression (Opt-In Injection)**: Tool factories (`make_sql_tool`, `make_retrieval_tool`, `make_generic_sql_tool`, `make_generic_retrieval_tool`) support an optional `headroom_mgr` parameter that compresses outputs exceeding `min_tokens=250` targeting ratio $r=0.7$. **Note:** Default CLI, UI server, and benchmark entrypoints do not currently pass a `headroom_mgr` into the tools, so tool payloads flow uncompressed unless a caller explicitly injects a shared `HeadroomManager`.
 - **Session-Scoped In-Memory Raw Store**: Uncompressed payloads are cached strictly in-memory per session (`SessionRawContentStore`) with LRU eviction and zero cross-tenant leakage.
 
 ### 2. The Verbatim Grounding Guarantee
-In high-precision manufacturing, rounding errors or missed tolerances are unacceptable (e.g., bolt torque tolerances `48.5 Nm ± 1.5 Nm`). The system enforces a **Dual Representation Pattern**:
+In high-precision manufacturing, rounding errors or missed tolerances are unacceptable (e.g., bolt torque tolerances `48.5 Nm ± 1.5 Nm`). When a shared `HeadroomManager` is injected into tool factories, the system enforces a **Dual Representation Pattern**:
 - Every compressed payload is tagged with a deterministic hash: `[hash=8f1c3a]`.
-- The agent is equipped with the `retrieve_uncompressed_evidence(evidence_hash)` tool.
+- The agent is equipped with the `retrieve_uncompressed_evidence(content_hash)` tool (populated whenever a shared `headroom_mgr` compresses tool outputs).
 - If the agent evaluates a safety-critical **Class A defect** or requires exact verification before a stop-ship recommendation, it retrieves the original text byte-for-byte from the in-memory store.
 
 ### 3. Cache Coexistence & Layer Architecture
