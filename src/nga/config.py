@@ -131,6 +131,8 @@ class Settings:
     headroom_min_tokens_to_compress: int
     headroom_memory_top_k: int
     headroom_memory_db_path: str
+    # LLM output token cap (prevents OpenRouter 64k window credit reservations)
+    llm_max_tokens: int = 2048
 
     @property
     def provider(self) -> str:
@@ -178,6 +180,13 @@ class Settings:
             or "false"
         ).strip().lower()
         tracing_enabled = tracing_raw in ("1", "true", "yes")
+
+        raw_max_tokens = (os.getenv("LLM_MAX_TOKENS") or "2048").strip()
+        llm_max_tokens = int(raw_max_tokens)
+        if llm_max_tokens <= 0:
+            raise ValueError(
+                f"LLM_MAX_TOKENS must be a positive integer, got: {llm_max_tokens}"
+            )
 
         return cls(
             execution_environment=environment,
@@ -272,4 +281,5 @@ class Settings:
             headroom_memory_db_path=os.getenv(
                 "HEADROOM_MEMORY_DB_PATH", "data/headroom_memory.db"
             ),
+            llm_max_tokens=llm_max_tokens,
         )

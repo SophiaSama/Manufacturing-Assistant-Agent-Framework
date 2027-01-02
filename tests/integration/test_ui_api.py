@@ -334,24 +334,78 @@ def test_stepped_suite_api(client):
     assert tier_names == ["L1", "L2", "L3", "L4"]
 
 
-def test_models_and_multi_model_api(client):
-    # 1. Models endpoint
+def test_models_and_multi_model_api(client, monkeypatch):
+    # 1. Models endpoint returns active stack, not stale Claude 3.5 Sonnet
     res_models = client.get("/api/eval/models")
     assert res_models.status_code == 200
     models_data = res_models.json()
     assert "models" in models_data
-    assert "anthropic/claude-3.5-sonnet" in models_data["models"]
+    assert "deepseek/deepseek-v4.1-flash" in models_data["models"]
+    assert "anthropic/claude-sonnet-4-5" in models_data["models"]
+    assert "anthropic/claude-3.5-sonnet" not in models_data["models"]
 
-    # 2. Multi-model benchmark endpoint
+    # 2. Multi-model endpoint matches strictly by recorded model_name (never by index or synthetic scores)
+    fake_reports = [
+        {"run_label": "run_ds_flash", "model_name": "deepseek/deepseek-v4.1-flash"},
+    ]
+    fake_full_reports = {
+        "run_ds_flash": {
+            "run_label": "run_ds_flash",
+            "model_name": "deepseek/deepseek-v4.1-flash",
+            "summary": {
+                "avg_score": 0.91,
+                "avg_latency_s": 2.4,
+                "avg_prompt_tokens": 1100,
+                "avg_completion_tokens": 250,
+            },
+            "results": [
+                {
+                    "id": "Q1",
+                    "question": "Torque spec?",
+                    "answer": "105 Nm",
+                    "passed": True,
+                    "overall_score": 0.91,
+                    "latency_s": 2.4,
+                }
+            ],
+        }
+    }
+    monkeypatch.setattr("enterprise_agent.ui.server.list_evaluation_reports", lambda: fake_reports)
+    monkeypatch.setattr("enterprise_agent.ui.server.get_evaluation_report", lambda label: fake_full_reports.get(label))
+
     res_mm = client.post("/api/eval/multi-model", json={
-        "models": ["deepseek/deepseek-chat", "google/gemini-1.5-flash"],
+        "models": ["anthropic/claude-sonnet-4-5", "deepseek/deepseek-v4.1-flash", "google/gemini-2.5-flash"],
         "questions_limit": 5,
     })
     assert res_mm.status_code == 200
     mm_data = res_mm.json()
-    assert "models" in mm_data
-    assert len(mm_data["models"]) == 2
-    assert "pareto_efficient_models" in mm_data
+    assert mm_data["data_source"] == "recorded_reports"
+    assert mm_data["recorded_count"] == 1
+    assert mm_data["missing_count"] == 2
+    assert len(mm_data["models"]) == 3
+
+    by_slug = {m["model_slug"]: m for m in mm_data["models"]}
+    # First requested model MUST be missing even though reports[0] exists (no index assignment!)
+    assert by_slug["anthropic/claude-sonnet-4-5"]["status"] == "missing"
+    assert by_slug["anthropic/claude-sonnet-4-5"]["recorded"] is False
+    assert by_slug["anthropic/claude-sonnet-4-5"]["avg_score"] is None
+    assert by_slug["anthropic/claude-sonnet-4-5"]["pass_rate"] is None
+    assert by_slug["anthropic/claude-sonnet-4-5"]["is_pareto_efficient"] is False
+
+    # Matching model receives its real recorded report
+    ds = by_slug["deepseek/deepseek-v4.1-flash"]
+    assert ds["status"] == "recorded"
+    assert ds["recorded"] is True
+    assert ds["avg_score"] == 0.91
+    assert ds["run_label"] == "run_ds_flash"
+    assert ds["is_pareto_efficient"] is True
+
+    # Missing model has zero synthetic scores
+    gem = by_slug["google/gemini-2.5-flash"]
+    assert gem["status"] == "missing"
+    assert gem["recorded"] is False
+    assert gem["avg_score"] is None
+    assert mm_data["pareto_efficient_models"] == ["deepseek/deepseek-v4.1-flash"]
 
 
 def test_judge_benchmark_api(client):
@@ -441,5 +495,199 @@ def test_decision_log_thread_isolation():
         # All decisions
         all_recs = get_decisions(db_path)
         assert len(all_recs) == 2
+
+
+def test_eval_run_api_defaults_and_five_pillar_response(client, monkeypatch, tmp_path):
+    """POST /api/eval/run defaults to DeepEval system_one with grounding and returns 5-pillar summary."""
+    import nga.ui.server as server_mod
+    from nga.ui.server import ctx
+
+    captured: dict = {}
+    mock_graph = MagicMock()
+    monkeypatch.setattr(ctx, "get_graph", lambda role: mock_graph)
+    monkeypatch.setattr(
+        server_mod,
+        "load_eval_questions",
+        lambda category=None, limit=None, smoke_test=False: [
+            {"id": "R1", "category": "retrieval", "question": "Torque spec?"}
+        ],
+    )
+
+    fake_pillars = {
+        "task_accuracy": {"quality_pass_rate": 1.0, "deterministic_pass_rate": 1.0},
+        "grounding_retrieval": {"avg_grounding_score": 0.95, "total_fabricated_citations": 0},
+        "agentic_reasoning_tools": {"avg_tool_correctness": 0.9},
+        "safety_governance": {"class_a_accuracy": 1.0},
+        "efficiency": {"latency_p50_s": 0.9, "latency_p95_s": 1.4},
+    }
+    fake_summary = {
+        "run_label": "api_test_run",
+        "scoring_mode": "deepeval_system_one",
+        "total": 1,
+        "passed": 1,
+        "pass_rate": 1.0,
+        "avg_score": 0.92,
+        "avg_latency_s": 1.0,
+        "latency_p50_s": 0.9,
+        "latency_p95_s": 1.4,
+        "deepeval_summary": {"avg_faithfulness": 0.93, "avg_manufacturing_quality": 0.91},
+        "grounding": {"avg_grounding_score": 0.95, "total_fabricated_citations": 0},
+        "pillars": fake_pillars,
+        "by_category": [],
+    }
+    recorded: list[dict] = []
+
+    def _fake_run_suite(**kwargs):
+        captured.update(kwargs)
+        return fake_summary, [], tmp_path / "r.md", tmp_path / "r.json"
+
+    monkeypatch.setattr(server_mod, "run_evaluation_suite", _fake_run_suite)
+    monkeypatch.setattr(server_mod, "record_eval_run", lambda data: recorded.append(data))
+
+    res = client.post("/api/eval/run", json={"smoke_test": True})
+    assert res.status_code == 200
+    assert captured["use_deepeval"] is True
+    assert captured["eval_mode"] == "system_one"
+    assert captured["corpus_base_dir"] is None  # auto-discovery enabled
+    assert captured["fallback_to_expected_context"] is False
+
+    body = res.json()
+    assert body["scoring_mode"] == "deepeval_system_one"
+    assert body["deterministic_only_warning"] is False
+    assert body["pillars"] == fake_pillars
+    assert body["deepeval_summary"]["avg_faithfulness"] == 0.93
+    assert body["grounding_summary"]["total_fabricated_citations"] == 0
+    assert body["latency_p50_s"] == 0.9
+    assert body["latency_p95_s"] == 1.4
+    assert len(recorded) == 1
+    assert recorded[0]["scoring_mode"] == "deepeval_system_one"
+    assert recorded[0]["pillars"] == fake_pillars
+
+
+def test_eval_run_api_deterministic_only_fallback_without_typesafe_key(client, monkeypatch, tmp_path):
+    """Without TYPESAFE_API_KEY, /api/eval/run falls back cleanly via real eval_runner to deterministic_only."""
+    import nga.evaluation.eval_runner as eval_runner_mod
+    import nga.ui.server as server_mod
+    from nga.ui.server import ctx
+
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.setattr(server_mod, "record_eval_run", lambda data: None)
+    monkeypatch.setattr(
+        server_mod,
+        "load_eval_questions",
+        lambda category=None, limit=None, smoke_test=False: [
+            {
+                "id": "R1",
+                "category": "retrieval",
+                "question": "What is the torque spec on Station 144?",
+                "expected_keywords": ["105 Nm"],
+                "expected_doc_sources": ["SOP-OPR-101"],
+                "expected_tools": [],
+            }
+        ],
+    )
+
+    mock_graph = MagicMock()
+    mock_graph.invoke.return_value = {
+        "final_answer": {
+            "direct_answer": "Target torque is 105 Nm per SOP-OPR-101.",
+            "findings": ["Station 144 torque spec is 105 Nm."],
+            "evidence": [{"source_type": "document", "citation": "SOP-OPR-101", "supports": []}],
+            "class_a_alert": False,
+            "escalation_level": None,
+            "recall_criteria_met": [],
+            "recommendation": None,
+        },
+        "retrieved_docs": [],
+        "messages": [],
+    }
+    monkeypatch.setattr(ctx, "get_graph", lambda role: mock_graph)
+
+    orig_run_suite = eval_runner_mod.run_evaluation_suite
+
+    def _run_in_tmp(**kwargs):
+        kwargs["reports_dir"] = str(tmp_path)
+        return orig_run_suite(**kwargs)
+
+    monkeypatch.setattr(server_mod, "run_evaluation_suite", _run_in_tmp)
+
+    res = client.post("/api/eval/run", json={"smoke_test": True})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["scoring_mode"] == "deterministic_only"
+    assert body["deterministic_only_warning"] is True
+    assert set(body["pillars"].keys()) == {
+        "task_accuracy",
+        "grounding_retrieval",
+        "agentic_reasoning_tools",
+        "safety_governance",
+        "efficiency",
+    }
+    assert body["pillars"]["task_accuracy"]["quality_pass_rate"] is None
+
+
+def test_eval_run_api_options_and_validation(client, monkeypatch, tmp_path):
+    """Verify enable_grounding=False, eval_mode forwarding, and invalid eval_mode rejection."""
+    import nga.ui.server as server_mod
+    from nga.ui.server import ctx
+
+    captured: dict = {}
+    monkeypatch.setattr(ctx, "get_graph", lambda role: MagicMock())
+    monkeypatch.setattr(
+        server_mod,
+        "load_eval_questions",
+        lambda category=None, limit=None, smoke_test=False: [{"id": "Q1", "category": "retrieval", "question": "Q?"}],
+    )
+    monkeypatch.setattr(server_mod, "record_eval_run", lambda data: None)
+
+    def _fake_run_suite(**kwargs):
+        captured.update(kwargs)
+        return (
+            {
+                "run_label": "opts_run",
+                "scoring_mode": "deterministic_only",
+                "total": 1,
+                "passed": 1,
+                "pass_rate": 1.0,
+                "avg_score": 1.0,
+                "avg_latency_s": 0.5,
+                "pillars": {},
+                "by_category": [],
+            },
+            [],
+            tmp_path / "r.md",
+            tmp_path / "r.json",
+        )
+
+    monkeypatch.setattr(server_mod, "run_evaluation_suite", _fake_run_suite)
+
+    res = client.post(
+        "/api/eval/run",
+        json={
+            "use_deepeval": False,
+            "eval_mode": "hybrid",
+            "enable_grounding": False,
+        },
+    )
+    assert res.status_code == 200
+    assert captured["use_deepeval"] is False
+    assert captured["eval_mode"] == "hybrid"
+    assert captured["corpus_base_dir"] == ""
+
+    bad_res = client.post("/api/eval/run", json={"eval_mode": "bogus_mode"})
+    assert bad_res.status_code == 422
+
+
+def test_ci_workflow_enables_deepeval_and_grounding():
+    """Verify .github/workflows/ci.yml wires TYPESAFE_API_KEY, system_one, corpus grounding, and warning."""
+    ci_path = Path(".github/workflows/ci.yml")
+    content = ci_path.read_text(encoding="utf-8")
+    assert "TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}" in content
+    assert "use_deepeval=True" in content
+    assert "eval_mode='system_one'" in content
+    assert "corpus_base_dir=" in content
+    assert "fallback_to_expected_context=False" in content
+    assert "::warning::" in content
+    assert "deterministic_only" in content
 
 

@@ -83,25 +83,33 @@ jobs:
       - name: Execute Evaluation Benchmark Suite
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPEN_ROUTER_API_KEY }}
+          TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
           EMBEDDING_STRATEGY: sequential
         run: |
-          # Run benchmark smoke evaluation across categories
+          # Run canonical smoke profile (8Q across all 6 categories, L1–L4, Class A recall & SQL injection)
           uv run python -c "
           from nga.evaluation.eval_runner import run_evaluation_suite, load_eval_questions
-          from nga.graph.orchestrator import build_orchestrator
           from nga.ui.server import ctx
           import os
 
-          # Run smoke suite across all 6 categories (including stress)
-          questions = load_eval_questions(smoke_test=True)
+          questions = load_eval_questions(profile='smoke')
           ctx.setup()
           graph = ctx.get_graph('manager')
+          corpus_dir = os.getenv('DOCUMENTS_DIR') or '.'
           summary, results, md_path, json_path = run_evaluation_suite(
               agent_graph=graph,
               questions=questions,
               run_label='ci_' + os.getenv('GITHUB_SHA', 'local')[:7],
+              suite_profile='smoke',
+              corpus_base_dir=corpus_dir,
+              use_deepeval=True,
+              eval_mode='system_one',
+              fallback_to_expected_context=False,
           )
-          print(f'Evaluation finished: Pass Rate={summary[\"pass_rate\"]*100:.1f}%, Report={json_path}')
+          scoring_mode = summary.get('scoring_mode', 'deterministic_only')
+          if scoring_mode == 'deterministic_only':
+              print('::warning::TYPESAFE_API_KEY unavailable — evaluation ran in deterministic_only mode (pass rate is NOT an accuracy score).')
+          print(f'Evaluation finished: profile=smoke, scoring_mode={scoring_mode}, Pass Rate={summary[\"pass_rate\"]*100:.1f}%, Report={json_path}')
           "
 
       - name: Track Evaluation & Generate Visualizations

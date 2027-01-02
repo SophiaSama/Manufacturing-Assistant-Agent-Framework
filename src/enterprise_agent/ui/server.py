@@ -10,7 +10,7 @@ import uuid
 from collections import Counter, deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,6 +27,7 @@ from enterprise_agent.evaluation.ci_tracker import (
     record_eval_run,
 )
 from enterprise_agent.evaluation.multi_model_eval import (
+    DEFAULT_ARENA_MODELS,
     MODEL_REGISTRY,
     generate_multi_model_analysis,
 )
@@ -179,6 +180,23 @@ class EvalRunRequest(BaseModel):
     run_label: str | None = Field(None, description="Custom run label")
     role: str = Field("manager", description="Role for evaluation execution")
     cache_mode: str = Field("cold", description="'cold' (default) or 'hot' (eval cache enabled)")
+    use_deepeval: bool = Field(True, description="Enable DeepEval judging (defaults to True)")
+    eval_mode: Literal["system_one", "hybrid", "llm"] = Field(
+        "system_one",
+        description="DeepEval scoring mode ('system_one', 'hybrid', or 'llm')",
+    )
+    enable_grounding: bool = Field(
+        True,
+        description="Enable deterministic corpus citation grounding checks",
+    )
+    corpus_base_dir: str | None = Field(
+        None,
+        description="Optional explicit corpus root directory (auto-discovered when omitted)",
+    )
+    fallback_to_expected_context: bool = Field(
+        False,
+        description="Allow fallback to expected_context when retrieval context is empty",
+    )
 
 
 class EvalCompareRequest(BaseModel):
@@ -192,12 +210,7 @@ class BaselineCompareRequest(BaseModel):
 
 
 class MultiModelEvalRequest(BaseModel):
-    models: list[str] = Field(default_factory=lambda: [
-        "anthropic/claude-3.5-sonnet",
-        "openai/gpt-4o",
-        "deepseek/deepseek-chat",
-        "google/gemini-1.5-flash",
-    ])
+    models: list[str] = Field(default_factory=lambda: list(DEFAULT_ARENA_MODELS))
     questions_limit: int = Field(10, description="Max questions to evaluate")
 
 
@@ -1091,7 +1104,19 @@ def create_app() -> FastAPI:
         if not questions:
             raise HTTPException(status_code=400, detail="No evaluation questions match criteria")
 
-        logger.info("Executing eval run: category=%s, count=%d, smoke_test=%s, cache_mode=%s", request.category, len(questions), request.smoke_test, request.cache_mode)
+        effective_corpus_dir = (
+            "" if not request.enable_grounding else request.corpus_base_dir
+        )
+        logger.info(
+            "Executing eval run: category=%s, count=%d, smoke_test=%s, cache_mode=%s, use_deepeval=%s, eval_mode=%s, grounding=%s",
+            request.category,
+            len(questions),
+            request.smoke_test,
+            request.cache_mode,
+            request.use_deepeval,
+            request.eval_mode,
+            request.enable_grounding,
+        )
         summary, results, md_path, json_path = run_evaluation_suite(
             agent_graph=graph,
             questions=questions,
@@ -1099,12 +1124,29 @@ def create_app() -> FastAPI:
             role=request.role,
             cache_mode=request.cache_mode,
             eval_cache_db_path=ctx.settings.cache_eval_db_path if request.cache_mode == "hot" else None,
+            corpus_base_dir=effective_corpus_dir,
+            use_deepeval=request.use_deepeval,
+            eval_mode=request.eval_mode,
+            fallback_to_expected_context=request.fallback_to_expected_context,
         )
+
+        scoring_mode = summary.get("scoring_mode") or "deterministic_only"
+        pillars = summary.get("pillars") or {}
+        deepeval_summary = summary.get("deepeval_summary")
+        grounding_summary = summary.get("grounding")
+        latency_p50_s = summary.get("latency_p50_s")
+        latency_p95_s = summary.get("latency_p95_s")
 
         # Automatically record to history ledger for trend tracking
         try:
             report_data = {
                 "run_label": summary.get("run_label"),
+                "scoring_mode": scoring_mode,
+                "latency_p50_s": latency_p50_s,
+                "latency_p95_s": latency_p95_s,
+                "deepeval_summary": deepeval_summary,
+                "grounding_summary": grounding_summary,
+                "pillars": pillars,
                 "summary": summary,
                 "results": [r.__dict__ if hasattr(r, "__dict__") else r for r in results],
             }
@@ -1114,6 +1156,13 @@ def create_app() -> FastAPI:
 
         return {
             "run_label": summary.get("run_label"),
+            "scoring_mode": scoring_mode,
+            "deterministic_only_warning": scoring_mode == "deterministic_only",
+            "pillars": pillars,
+            "deepeval_summary": deepeval_summary,
+            "grounding_summary": grounding_summary,
+            "latency_p50_s": latency_p50_s,
+            "latency_p95_s": latency_p95_s,
             "summary": summary,
             "results_count": len(results),
             "md_report_path": str(md_path),
@@ -1389,6 +1438,7 @@ def create_app() -> FastAPI:
     def get_release_gate_status(
         candidate_label: str | None = None,
         baseline_label: str | None = None,
+        allow_deterministic_only: bool = False,
     ) -> dict[str, Any]:
         """Dashboard 3: Automated Hard Release Criteria Gate."""
         reports = list_evaluation_reports()
@@ -1403,7 +1453,11 @@ def create_app() -> FastAPI:
         if not cand or not base:
             raise HTTPException(status_code=404, detail="Requested evaluation reports not found")
 
-        gate_result = evaluate_release_gate(base, cand)
+        gate_result = evaluate_release_gate(
+            base,
+            cand,
+            allow_deterministic_only=allow_deterministic_only,
+        )
         return {
             "status": gate_result.status,
             "passed_checks": gate_result.passed_checks,
@@ -1412,6 +1466,8 @@ def create_app() -> FastAPI:
             "reasons": gate_result.reasons,
             "regressions": gate_result.regressions,
             "rollback_recommended": gate_result.rollback_recommended,
+            "allow_deterministic_only": allow_deterministic_only,
+            "scoring_mode": cand.get("scoring_mode") or (cand.get("summary") or {}).get("scoring_mode"),
             "candidate": cand_label,
             "baseline": base_label,
         }
@@ -1423,36 +1479,22 @@ def create_app() -> FastAPI:
 
     @app.post("/api/eval/multi-model")
     def get_multi_model_analysis(request: MultiModelEvalRequest) -> dict[str, Any]:
-        """Dashboard 4: Multi-Model Evaluation Arena and Pareto Frontier."""
-        benchmark_file = Path("reports/eval/multi_model_benchmark.json")
-        if not benchmark_file.exists():
-            benchmark_file = Path("reports/multi_model/multi_model_benchmark.json")
-        if benchmark_file.exists():
-            try:
-                with open(benchmark_file, encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                pass
-
-        # Synthesize multi-model analysis using recorded reports or model registry
+        """Dashboard 4: Multi-Model Evaluation Arena matched strictly by recorded model_name."""
         reports = list_evaluation_reports()
-        runs_by_model: dict[str, dict] = {}
-        for idx, mslug in enumerate(request.models):
-            if idx < len(reports):
-                runs_by_model[mslug] = get_evaluation_report(reports[idx]["run_label"]) or {}
-            else:
-                # Reference baseline profile for model comparison
-                runs_by_model[mslug] = {
-                    "summary": {
-                        "avg_score": round(0.84 + (idx % 3) * 0.04, 3),
-                        "avg_latency_s": round(3.2 + (idx * 1.5), 2),
-                        "avg_prompt_tokens": 1420,
-                        "avg_completion_tokens": 340,
-                    },
-                    "results": [],
-                }
+        latest_by_model: dict[str, dict[str, Any]] = {}
+        for rep_meta in reports:
+            rec_model = rep_meta.get("model_name")
+            if not isinstance(rec_model, str) or not rec_model or rec_model in latest_by_model:
+                continue
+            full_report = get_evaluation_report(rep_meta["run_label"])
+            if isinstance(full_report, dict) and full_report.get("model_name") == rec_model:
+                latest_by_model[rec_model] = full_report
 
-        return generate_multi_model_analysis(runs_by_model)
+        runs_by_model: dict[str, dict[str, Any] | None] = {
+            mslug: latest_by_model.get(mslug)
+            for mslug in request.models
+        }
+        return generate_multi_model_analysis(runs_by_model, save=False)
 
     # ── Jev Judge Benchmark & Markdown Reports Endpoints ─────────────────────
 

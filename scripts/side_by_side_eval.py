@@ -1,10 +1,14 @@
-"""CLI script to run the Legacy NGA Jev Harness and DeepEval Harness side-by-side.
+"""Offline judge-calibration CLI comparing a baseline evaluator against DeepEval.
+
+NOTE: Strictly an offline judge-calibration tool (NOT a live agent benchmark).
+Use ``nga.evaluation.eval_runner`` or ``pytest tests/benchmarks/test_benchmark.py``
+for live end-to-end agent evaluation.
 
 Usage:
-    # Default: pure Jev-only execution (`eval_mode="system_one"`, `model="jev-1.13.0"`)
+    # Default: compare DeepEval system_one baseline vs candidate (jev-1.13.0)
     uv run python scripts/side_by_side_eval.py --limit 6
 
-    # Opt-in hybrid mode (LLM extracts claims & writes reasons; Jev decides verdicts)
+    # Compare system_one baseline vs hybrid mode (LLM extraction + Jev verdicts)
     uv run python scripts/side_by_side_eval.py --eval-mode hybrid --limit 6
 """
 
@@ -28,11 +32,11 @@ from nga.evaluation.deepeval_metrics import (
 )
 from nga.evaluation.judge import (
     JevEvaluationResult,
-    evaluate_with_jev,
     is_api_error,
 )
 from nga.evaluation.side_by_side import (
     DEFAULT_CONFLICT_SCENARIOS,
+    build_deepeval_baseline_evaluator,
     format_side_by_side_markdown,
     run_side_by_side_comparison,
     save_side_by_side_report,
@@ -55,7 +59,7 @@ def main(
     max_workers: int = 4,
 ) -> bool:
     parser = argparse.ArgumentParser(
-        description="Run Legacy NGA Jev Harness and DeepEval Harness side-by-side."
+        description="Offline judge-calibration tool: baseline evaluator vs DeepEval (JevEval + RAG metrics)."
     )
     parser.add_argument(
         "--limit",
@@ -97,7 +101,7 @@ def main(
     configure_tracing()
 
     print("=" * 80)
-    print("NGA MANUFACTURING ASSISTANT — SIDE-BY-SIDE HARNESS COMPARISON (LEGACY vs DEEPEVAL)")
+    print("NGA MANUFACTURING ASSISTANT — OFFLINE JUDGE CALIBRATION (BASELINE vs DEEPEVAL)")
     print(f"Pinned Model: {eff_model} | Eval Mode: {eff_eval_mode}")
     print("=" * 80)
 
@@ -148,10 +152,12 @@ def main(
         "source_docs": ["SOP-OPR-101"],
     }
     probe_cand = "Based on SOP-OPR-101, the lug nut torque at Station 144 is 105 Nm."
-    leg_fn = legacy_evaluator or (lambda c, g: evaluate_with_jev(c, g))
+    baseline_fn = legacy_evaluator or build_deepeval_baseline_evaluator(
+        system_one_model=eff_model
+    )
 
     try:
-        _ = leg_fn(probe_cand, probe_q["expected_answer"])
+        _ = baseline_fn(probe_cand, probe_q["expected_answer"])
         probe_tc = to_deep_eval_test_case(probe_q, actual_output=probe_cand)
         _ = evaluate_test_case_with_deepeval(
             test_case=probe_tc,
@@ -181,7 +187,7 @@ def main(
         eval_mode=eff_eval_mode,
         system_one_model=eff_model,
         llm_model=llm_model,
-        legacy_evaluator=legacy_evaluator,
+        legacy_evaluator=baseline_fn,
         max_workers=eff_workers,
     )
 

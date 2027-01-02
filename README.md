@@ -36,13 +36,13 @@ The repository contains:
    - `graph`: Domain-adaptive LangGraph state machine orchestration and HITL policy gates (`build_enterprise_agent_graph`).
    - `cache`: SQLite-backed multi-tier caching (`EnterpriseCache`, `CachedEmbeddings`, `cached_run_query`, `cached_retrieve`).
    - `compression`: Headroom context compression and session raw store.
-   - `evaluation`: Deterministic grounding verification (`grounding.py`), DeepEval adapter (`deepeval_adapter.py`), custom domain metrics (`deepeval_metrics.py`), TypeSafe Jev judge (`judge.py`), side-by-side benchmarking (`side_by_side.py`), and CI trend tracking.
+   - `evaluation`: Deterministic grounding verification (`grounding.py`), DeepEval adapter (`deepeval_adapter.py`), canonical DeepEval RAG/`ToolCorrectness`/`JevEval` metrics (`deepeval_metrics.py`), shared judge error/rubric helpers & optional LLM calibration judge (`judge.py`), offline judge calibration (`side_by_side.py`), release gate (`release_gate.py`), real-telemetry multi-model arena (`multi_model_eval.py`), and CI trend tracking (`ci_tracker.py`).
    - `memory`: Episodic semantic memory, decision logs, and SQLite checkpointers.
    - `tracing`: OpenTelemetry tracing instrumentation.
    - `ui`: Domain-adaptive FastAPI server and web dashboard.
 2. **Flagship Domain: NGA Manufacturing Assistant (`src/nga/`)**: Specialized automotive manufacturing assistant tailored for the synthetic **Apex Automotive — Northgate Assembly Plant (NGA)**, maintaining **backward-compatibility shims** that re-export canonical `enterprise_agent` components alongside manufacturing-specific GraphRAG builders, assets, and seed database (`nga.db`).
 3. **Banking Domain Pack (`domains/banking/`)**: A financial crime and AML/sanctions compliance decision support pack demonstrating domain portability across banking policies, SAR filings, and OFAC watchlists.
-4. **Deterministic Evaluation & Grounding Suite**: 4-tier stepped benchmark suites (85 questions), quantitative Graph Quality metrics, A/B release gates, multi-model Pareto arena, citation existence & retrieval provenance verification, **TypeSafe AI Jev** calibrated System One scoring, and **Headroom multi-hop long reasoning chain benchmarks**.
+4. **Deterministic Evaluation & Grounding Suite**: Consolidated `eval_runner` with stratified suite profiles (`smoke` 8Q / `core` 24Q / `full` 85Q), unified contradiction scenarios (`eval-questions/conflicts.json`), Banking AML benchmark pack (`domains/banking/eval_questions.json`), DeepEval `system_one` RAG + `ToolCorrectnessMetric` + `JevEval` scoring, unbundled 5-pillar scorecards, quantitative Graph Quality metrics, enforced Release Gates, real-telemetry Multi-Model Arena, and deterministic citation grounding verification.
 
 ---
 
@@ -57,7 +57,7 @@ The repository contains:
 | **Context Compression & Memory** | ![Headroom AI](https://img.shields.io/badge/Headroom_AI-0EA5E9?style=flat-square&logo=databricks&logoColor=white) **Headroom AI** (`headroom-ai`) | Session-isolated context compression for RAG tool outputs and multi-turn message history with deterministic SHA-256 hash markers, 100% byte-for-byte uncompressed evidence recovery, and episodic plant incident memory. |
 | **Security & SQL Engine** | ![SQLGlot](https://img.shields.io/badge/SQLGlot-E34F26?style=flat-square&logo=postgresql&logoColor=white) ![SQLite](https://img.shields.io/badge/SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white) **SQLGlot + SQLite** | Strict SQL AST parser and validator. Validates generated text-to-SQL commands prior to execution, restricting queries strictly to single, read-only `SELECT` statements matching the live database schema. |
 | **Fast Evaluation Judge** | ![TypeSafe AI Jev](https://img.shields.io/badge/TypeSafe_AI-Jev-6366F1?style=flat-square&logo=lightning&logoColor=white) **TypeSafe AI Jev** (`jev-1.13.0`) | System One non-generative decision model using Reinforcement Learning for Calibrated Decisions (RLCD). Evaluates groundedness and correctness in sub-50ms with zero token generation cost. |
-| **RAG Evaluation** | ![DeepEval](https://img.shields.io/badge/DeepEval-7C3AED?style=flat-square&logo=checkmarx&logoColor=white) **DeepEval** (`deepeval`) | Standardized RAG evaluation harness measuring `FaithfulnessMetric`, `AnswerRelevancyMetric`, `ContextualPrecisionMetric`, `ContextualRecallMetric`, and custom `JevEval` rubrics across `LLMTestCase` and `ToolCall` artifacts. |
+| **RAG Evaluation** | ![DeepEval](https://img.shields.io/badge/DeepEval-7C3AED?style=flat-square&logo=checkmarx&logoColor=white) **DeepEval** (`deepeval`) | Standardized RAG & agent evaluation harness running `FaithfulnessMetric`, `AnswerRelevancyMetric`, `ContextualPrecisionMetric`, `ContextualRecallMetric`, `ToolCorrectnessMetric`, and custom `JevEval` rubrics in `eval_mode="system_one"` (pinned to `jev-1.13.0`) with unbundled 5-pillar pass/fail gating across `LLMTestCase` and `ToolCall` artifacts. |
 | **Observability & Tracing** | ![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-F5A800?style=flat-square&logo=opentelemetry&logoColor=black) **OpenTelemetry** | Standardized distributed tracing across LangGraph nodes, Jev System One calls, RAG retrievals, and DeepEval evaluations with Arize Phoenix / Jaeger compatibility. |
 | **Package Manager & Linter** | ![uv](https://img.shields.io/badge/uv-DE5FE9?style=flat-square&logo=astral&logoColor=white) ![Ruff](https://img.shields.io/badge/Ruff-D7FF64?style=flat-square&logo=ruff&logoColor=black) **uv / hatchling / Ruff** | Modern, reproducible Python package installer, workspace manager, and ultra-fast linter with locked dependencies. |
 | **Testing** | ![pytest](https://img.shields.io/badge/pytest-0A9EDC?style=flat-square&logo=pytest&logoColor=white) **pytest** | Full automated test suite covering unit APIs, integration benchmarks, stress tests, and deterministic grounding checks. |
@@ -67,38 +67,47 @@ The repository contains:
 ## 📐 System Architecture
 
 ```mermaid
-graph TD
+flowchart TD
     User(["User Prompt"]) --> UI["Web Dashboard / CLI"]
-    UI --> DomainRouter{"Domain Pack Loader"}
-    DomainRouter -- "pack.yaml" --> Config["Domain Configuration & RBAC Policy"]
-    
-    Config --> Orchestrator["LangGraph State Machine"]
-    
-    subgraph Execution Pipeline
-        Orchestrator --> Prep["prepare: Normalization, Jev Route & Episodic Memory Recall"]
-        Prep --> Agt["agent: History Compression + System Two Reasoning (CoT)"]
+    UI --> DomainRouter{"Domain Pack Loader (pack.yaml)"}
+
+    DomainRouter -- "Generic Packs (e.g. Banking)" --> GPrep["prepare: Extract Question Parts"]
+    subgraph Generic["Generic Enterprise Agent (enterprise_agent)"]
+        GPrep --> GAgt["agent: System Two LLM"]
+        GAgt --> GRouter{"should_continue (Rounds < 8)"}
+        GRouter -- "Tools Requested" --> GTools["tools: SQL + Vector + Jev Reranker"]
+        GTools --> GAgt
+        GRouter -- "Done / Limit" --> GSynth["synthesis: Parse FinalAnswer & Governance Gate"]
+        GSynth --> GHITL["hitl: Policy Gate & decisions_log"]
+        GHITL --> GEnd(["END"])
+    end
+
+    DomainRouter -- "Flagship NGA Manufacturing" --> Prep["prepare: Input Guard, Jev Model Route, Fan-out & Episodic Recall"]
+    subgraph NGA["NGA Manufacturing Orchestrator (nga)"]
+        Prep --> PrepRoute{"Input Guard Allowed?"}
+        PrepRoute -- "Blocked" --> GuardRej["guard_rejection: Safety / Off-Topic Rejection"]
+        GuardRej --> HITL
+
+        PrepRoute -- "Allowed" --> Agt["agent: Headroom History Compression (protect_recent=2) + System Two CoT"]
         Agt --> Router{"_route_after_agent: Stop Gate & Circuit Breaker"}
-        
+
         Router -- "Tool Call Requested & Rounds < 8" --> Tools["tools: ToolNode Execution"]
         Tools -- "SQL Query" --> SQLTool["SQL Engine: SQLGlot AST Validation & L2 Cache"]
-        Tools -- "Doc Search" --> HybridRetr["Hybrid Retrieval: Vector Store + GraphRAG + L1 Cache"]
+        Tools -- "Doc Search" --> HybridRetr["Hybrid Retrieval: Vector + GraphRAG + L1 Cache"]
         HybridRetr --> JevRerank["System One Reranker: TypeSafe Jev (Choice)"]
-        
-        SQLTool --> HeadroomCompress["Headroom Compression: r=0.7 + SHA-256 Hash Marker"]
-        JevRerank --> HeadroomCompress
-        Tools -- "Verbatim Check" --> RetrieveRaw["retrieve_uncompressed_evidence(hash): 100% Exact Recovery"]
-        
-        HeadroomCompress --> Agt
+        Tools -- "Optional Verbatim Check" --> RetrieveRaw["retrieve_uncompressed_evidence (when headroom_mgr injected)"]
+
+        SQLTool --> Agt
+        JevRerank --> Agt
         RetrieveRaw --> Agt
-        
-        Router -- "Circuit Breaker Tripped OR Jev Sufficiency Met OR No Tools" --> Synth["synthesis: Structured FinalAnswer & Class A Hazard Detection"]
-        Synth --> Grounding["grounding: Citation Provenance & Jev Fact Verification"]
-        Grounding --> HITL["hitl: Action Verb Interceptor & Governance Queue"]
+
+        Router -- "Circuit Breaker / Jev Sufficiency / No Tools" --> Synth["synthesis: FinalAnswer, Class A Hazard, Inline Jev Contradiction & Fact-Groundedness"]
+        Synth --> HITL["hitl: Action Verb Interceptor & decisions_log"]
         HITL -. "Dual-Write Approved Resolution" .-> EpisodicMem[("Headroom Episodic Memory")]
+        HITL --> Output(["END: Rendered Answer, Hazard Banners & Audit Trail"])
     end
-    
+
     EpisodicMem -. "Recall Past Incidents" .-> Prep
-    HITL --> Output(["Rendered Answer, Hazard Banners & Audit Trail"])
 ```
 
 ---
@@ -113,6 +122,7 @@ domains/
 │   └── pack.yaml             # Apex Automotive NGA configuration
 └── banking/
     ├── pack.yaml             # Global Horizon Bank AML configuration
+    ├── eval_questions.json   # 12-question Banking AML benchmark pack
     └── init_db.py            # SQLite seed script for banking transactions
 ```
 
@@ -149,14 +159,14 @@ Industrial manufacturing workflows frequently trigger multi-hop reasoning chains
 The framework integrates **Headroom AI (`headroom-ai`)** using an explicit node-level context optimization pattern (**Approach B**) coupled with episodic semantic memory (`src/enterprise_agent/compression/` and `src/enterprise_agent/memory/`, with `src/nga/` backward-compatibility shims):
 
 ### 1. Dual-Scope Context Compression
-- **Tool Payload Compression**: When tools (`query_nga_database`, `query_banking_database`, `search_sop_documents`) return outputs exceeding the threshold (`min_tokens=250`), Headroom compresses the textual payload targeting ratio $r=0.7$ (a conservative 30% reduction calibrated to protect technical parameters, part numbers, and error codes).
-- **Multi-Turn History Compression**: Prior to invoking the System Two LLM in `agent_node`, prior conversation turns are compressed with `protect_recent=2`, preserving immediate operational context while eliminating context bloat from earlier turns.
+- **Multi-Turn History Compression (Active by Default in NGA)**: Prior to invoking the System Two LLM in NGA's `agent` node (`HEADROOM_COMPRESSION_ENABLED=true`), prior conversation turns are compressed with `protect_recent=2`, preserving immediate operational context while eliminating context bloat from earlier turns.
+- **Tool Payload Compression (Opt-In Injection)**: Tool factories (`make_sql_tool`, `make_retrieval_tool`, `make_generic_sql_tool`, `make_generic_retrieval_tool`) support an optional `headroom_mgr` parameter that compresses outputs exceeding `min_tokens=250` targeting ratio $r=0.7$. **Note:** Default CLI, UI server, and benchmark entrypoints do not currently pass a `headroom_mgr` into the tools, so tool payloads flow uncompressed unless a caller explicitly injects a shared `HeadroomManager`.
 - **Session-Scoped In-Memory Raw Store**: Uncompressed payloads are cached strictly in-memory per session (`SessionRawContentStore`) with LRU eviction and zero cross-tenant leakage.
 
 ### 2. The Verbatim Grounding Guarantee
-In high-precision manufacturing, rounding errors or missed tolerances are unacceptable (e.g., bolt torque tolerances `48.5 Nm ± 1.5 Nm`). The system enforces a **Dual Representation Pattern**:
+In high-precision manufacturing, rounding errors or missed tolerances are unacceptable (e.g., bolt torque tolerances `48.5 Nm ± 1.5 Nm`). When a shared `HeadroomManager` is injected into tool factories, the system enforces a **Dual Representation Pattern**:
 - Every compressed payload is tagged with a deterministic hash: `[hash=8f1c3a]`.
-- The agent is equipped with the `retrieve_uncompressed_evidence(evidence_hash)` tool.
+- The agent is equipped with the `retrieve_uncompressed_evidence(content_hash)` tool (populated whenever a shared `headroom_mgr` compresses tool outputs).
 - If the agent evaluates a safety-critical **Class A defect** or requires exact verification before a stop-ship recommendation, it retrieves the original text byte-for-byte from the in-memory store.
 
 ### 3. Cache Coexistence & Layer Architecture
@@ -169,12 +179,8 @@ Headroom operates strictly downstream of the multi-tier input/execution cache (`
 - **Past Incident Recall**: During query preparation (`prepare_node`), the agent queries `data/headroom_memory.db` for semantically similar past plant incidents, presenting historical resolutions and root-cause analyses directly in the agent's system prompt.
 - **HITL Dual-Write**: Whenever an operator or plant manager approves a critical recommendation in the Human-in-the-Loop gate, the resolution is dual-written to `NgaEpisodicMemory` alongside the structured audit log in `app_state.db`.
 
-### 5. Multi-Hop Long Reasoning Benchmark Results
-Evaluated on long reasoning chains simulating complex multi-station audits and safety escalations (`tests/benchmarks/test_long_reasoning_benchmark.py`):
-- **LR1 (Station 144 Torque Drift & Recall Trace)**: Raw 6,644 chars $\to$ 1,878 chars (**71.7% token reduction**).
-- **LR2 (Assembly Lines 1 & 2 Breadth Audit)**: Raw 6,600 chars $\to$ 1,878 chars (**71.5% token reduction**).
-- **LR3 (Dual Safety Defect Regulatory Escalation)**: Raw 6,550 chars $\to$ 2,071 chars (**68.4% token reduction**).
-- **Verbatim Recovery**: **100% exact match** on all tolerance specifications via hash retrieval.
+### 5. Multi-Hop Compression Verification
+Compression and verbatim recovery behavior across multi-hop reasoning chains is covered offline by `tests/unit/test_compression.py` and `tests/unit/test_cache_headroom_interaction.py` (the former standalone `tests/benchmarks/test_long_reasoning_benchmark.py` file has been retired).
 
 ## 🛡️ Human-in-the-Loop (HITL) Safety & Governance
 
@@ -204,11 +210,12 @@ Configure your credentials in `.env`:
 # OpenRouter API Key for Cloud execution
 OPENROUTER_API_KEY=your-openrouter-api-key
 OPENROUTER_MODEL=anthropic/claude-sonnet-4-5
+LLM_MAX_TOKENS=2048
 
-# TypeSafe AI API Key (for System One Jev Reranking & Judge)
+# TypeSafe AI API Key (for System One Jev Reranking & DeepEval JevEval)
 TYPESAFE_API_KEY=your-typesafe-api-key
 RERANK_ENABLED=true
-RERANK_MODEL=jev-1.12
+RERANK_MODEL=jev-1.13.0
 RERANK_TOP_N=5
 
 # Active Domain Pack
@@ -506,7 +513,7 @@ assert grounding_result.provenance_score == 1.0        # All cited docs retrieve
 # 2. DeepEval Test Case Extraction & Jev Scoring
 from enterprise_agent.evaluation.deepeval_adapter import to_deep_eval_test_case
 from enterprise_agent.evaluation.deepeval_metrics import (
-    make_domain_jev_eval_metric,
+    make_generic_jev_eval_metric,
     evaluate_test_case_with_deepeval,
 )
 
@@ -515,12 +522,16 @@ test_case = to_deep_eval_test_case(
     actual_output=agent_answer,
     tool_outputs=live_tool_outputs,
     tools_called=["search_clinical_documents", "query_clinical_database"],
+    fallback_to_expected_context=False,
 )
-domain_metric = make_domain_jev_eval_metric(
+domain_metric = make_generic_jev_eval_metric(
     threshold=config.evaluation.pass_threshold,
     system_one_model="jev-1.13.0",
 )
-eval_result = evaluate_test_case_with_deepeval(test_case, custom_metrics=[domain_metric])
+eval_result = evaluate_test_case_with_deepeval(
+    test_case,
+    manufacturing_metric=domain_metric,
+)
 ```
 
 Run the automated integration test suite across your domain packs:
@@ -535,25 +546,26 @@ uv run pytest tests/integration/test_vertical_domain_portability.py tests/integr
 The platform features an evaluation architecture combining automated regression tests, multi-dashboard analytics, deterministic grounding auditing, and fast non-generative judges.
 
 ```
-                               ┌──────────────────────────────────────────────┐
-                               │       Evaluation Runner (85 Questions)       │
-                               └──────────────────────┬───────────────────────┘
-                                                      │
-                       ┌──────────────────────────────┴──────────────────────────────┐
-                       ▼                                                             ▼
-        ┌─────────────────────────────┐                               ┌─────────────────────────────┐
-        │   Deterministic Grounding   │                               │     LLM / Jev as Judge      │
-        │      Auditor (Tier 1 & 2)   │                               │   (Correctness & Quality)   │
-        └──────────────┬──────────────┘                               └──────────────┬──────────────┘
-                       │                                                             │
-         [Citation Existence & Provenance]                             [System One Calibrated Scoring]
-                       │                                                             │
-                       └──────────────────────────────┬──────────────────────────────┘
-                                                      ▼
-                                       ┌──────────────────────────────┐
-                                       │   Summary Report & History   │
-                                       │ (4 Dashboards & SVG Trends)  │
-                                       └──────────────────────────────┘
+                               ┌─────────────────────────────────────────────────────────────┐
+                               │ Evaluation Runner (smoke 8Q / core 24Q / full 85Q /         │
+                               │ conflicts 8Q / banking 12Q)                                 │
+                               └──────────────────────────────┬──────────────────────────────┘
+                                                              │
+                               ┌──────────────────────────────┴──────────────────────────────┐
+                               ▼                                                             ▼
+                ┌─────────────────────────────┐                               ┌─────────────────────────────┐
+                │   Deterministic Grounding   │                               │  DeepEval (system_one)      │
+                │      Auditor (Tier 1 & 2)   │                               │ RAG + ToolCorrect + JevEval │
+                └──────────────┬──────────────┘                               └──────────────┬──────────────┘
+                               │                                                             │
+                 [Citation Existence & Provenance]                             [jev-1.13.0 Calibrated Scoring]
+                               │                                                             │
+                               └──────────────────────────────┬──────────────────────────────┘
+                                                              ▼
+                                               ┌──────────────────────────────┐
+                                               │  5-Pillar Scorecard, Release │
+                                               │    Gate & CI Trend History   │
+                                               └──────────────────────────────┘
 ```
 
 ### 1. Deterministic Retrieval-Grounding Auditing (`src/enterprise_agent/evaluation/grounding.py`)
@@ -562,28 +574,44 @@ Validates that every citation produced in an agent's answer is grounded in real 
 - **Tier 2 — Retrieval Provenance**: Verifies that cited documents were genuinely retrieved by tool calls during the execution trajectory, eliminating orphan citations.
 - **Grounding Score**: Produces composite grounding scores and integrates them into CI evaluation reports.
 
-### 2. TypeSafe AI Jev Judge vs. Classical LLM Judge (`src/enterprise_agent/evaluation/judge.py`)
-- **TypeSafe AI Jev Judge**: Powered by `typesafe-ai/jev` (re-exported via `src/nga/evaluation/judge.py`), evaluating responses using non-generative System One calibrated scoring. Delivers sub-50ms evaluation latency with deterministic, reproducible scores and zero token generation cost. Pinned to `jev-1.13.0` for consistent baselines.
-- **Classical LLM Judge**: Evaluates answer accuracy and completeness via generative text prompting.
-- **Full-Suite Comparison**: Run the 85-question benchmark comparison script:
+### 2. Evaluation Runner, Suite Profiles & Budget Safeguards (`src/nga/evaluation/eval_runner.py`)
+All live agent benchmarks consolidate onto a single canonical runner (`eval_runner`), invoked directly via CLI, CI, or `pytest tests/benchmarks/test_benchmark.py` (the former `tests/benchmarks/test_curated_eval.py`, `tests/benchmarks/test_long_reasoning_benchmark.py`, and `scripts/full_suite_judge_comparison.py` have been retired):
+- **Stratified Suite Profiles** (over all 85 questions in `eval-questions/questions.json`):
+  - `smoke` (**8 Qs**, ~91% token reduction, PR CI default): `R1`, `SQL10`, `M6`, `S1`, `E1`, `E3`, `STR1`, `STR4` — covers all 6 categories, L1–L4, Class A recall, non-recall negative control, and SQL injection.
+  - `core` (**24 Qs**, ~72% token reduction, default for `test_benchmark` and pre-release gating): balanced 6 per tier (L1–L4), preserving all 6 categories, all 13 `target_capability` buckets, and all 7 `release_gate` invariants (`M6, S1, STR1, STR8, E1, E6, STR4`).
+  - `full` (**85 Qs**, opt-in `--suite full` for nightly/archival runs).
+- **Token & Cost Safeguards**:
+  - `LLM_MAX_TOKENS` (default `2048`) caps `max_tokens` / `num_predict` in `make_chat_model()` to prevent OpenRouter 64k output-window credit reservation failures on low-credit keys.
+  - `--max-tokens` / `--max-cost-usd` enforce a hard budget circuit breaker in `eval_runner` and `test_benchmark.py`, stopping cleanly and saving partial reports tagged with `budget_stopped=True` and `budget_stop_reason`.
+- **Example Commands**:
   ```bash
-  uv run python scripts/full_suite_judge_comparison.py
+  # Default core (24Q) benchmark via pytest (strict assertions; no silent skips)
+  uv run pytest tests/benchmarks/test_benchmark.py --suite core --cache-mode cold -v -s
+
+  # Smoke (8Q) with token/cost circuit breaker
+  uv run python -m nga.evaluation.eval_runner --suite smoke --max-tokens 50000 --max-cost-usd 0.50
+
+  # Full archival run (85Q)
+  uv run pytest tests/benchmarks/test_benchmark.py --suite full -v -s
   ```
 
 ### 3. DeepEval RAG & Custom `JevEval` Harness (`src/enterprise_agent/evaluation/deepeval_metrics.py`)
-The platform integrates **DeepEval (`>=4.3.1`)** with **TypeSafe Jev (`jev-1.13.0`)** as the judge for standard RAG metrics and manufacturing quality criteria (re-exported via `src/nga/evaluation/deepeval_metrics.py`):
-- **Built-in RAG Metrics**: `FaithfulnessMetric`, `AnswerRelevancyMetric`, `ContextualPrecisionMetric`, and `ContextualRecallMetric` evaluated by Jev.
-- **Domain & Manufacturing Quality `JevEval`**: Single-call 5-dimensional evaluation assessing 6-level rubric (`Score`), numerical tolerance accuracy (`Noul`), evidence grounding (`Noul`), completeness (`Noul`), and defect mode classification (`Choice`).
-- **Contradiction Handling `JevEval`**: Evaluates cross-document contradiction handling with automatic non-contradiction dropout.
+DeepEval `JevEval` (pinned to **`jev-1.13.0`**) is the single canonical Jev scoring implementation — the legacy standalone `evaluate_with_jev` / `make_jev_judge` helpers in `judge.py` have been retired (shared error classes, rubrics, and `make_llm_judge` remain for offline calibration).
+- **Built-in RAG & Tool Metrics**: `FaithfulnessMetric`, `AnswerRelevancyMetric`, `ContextualPrecisionMetric`, `ContextualRecallMetric`, and `ToolCorrectnessMetric` (deterministic `tools_called` vs `expected_tools` matching). Live runs pass `fallback_to_expected_context=False` so empty or failed retrieval is never masked by substituting `expected_answer`.
+- **Unbundled 5-Pillar Scoring & `deterministic_only` Mode**: Pass/fail checks evaluate unbundled pillar thresholds (`manufacturing_quality >= 0.75`, `answer_relevancy >= 0.80`, `faithfulness >= 0.85`, `grounding_score >= 0.85` with `0` fabricated citations, tool correctness met) and emit 5-pillar scorecards with p50/p95 latency. When `TYPESAFE_API_KEY` is absent, runs fall back cleanly to `"scoring_mode": "deterministic_only"` and label pass rates as structural/deterministic only.
+- **Domain & Manufacturing Quality `JevEval`**: `make_manufacturing_jev_eval_metric` (flagship manufacturing) and `make_generic_jev_eval_metric` (domain-agnostic, used by the 12-question Banking AML pack in `domains/banking/eval_questions.json`) run a single-call 5-dimensional evaluation assessing a 6-level rubric (`Score`), numerical precision (`Noul`), evidence grounding (`Noul`), completeness (`Noul`), and defect mode classification (`Choice`).
+- **Contradiction Handling `JevEval`**: Scores live `conflicts` profile runs against the canonical 8 scenarios in `eval-questions/conflicts.json` alongside strict deterministic both-values checking (target catch rate $\ge 87.5\%$), with automatic non-contradiction dropout.
 - **OpenTelemetry Tracing**: Each evaluation emits a `deepeval.evaluate_test_case` OpenTelemetry span with per-criterion scores, latency, tokens, cost, and confidence.
-- **Side-by-Side Comparison Runner**: Run the legacy Jev harness and DeepEval harness side-by-side to inspect per-criterion verdict agreement:
-  ```bash
-  # Pure System One mode (100% Jev-only, zero LLM calls, default)
-  uv run python scripts/side_by_side_eval.py --limit 6
+- **Offline Calibration Tools (NOT live agent benchmarks)**:
+  - `scripts/side_by_side_eval.py`: offline judge-calibration harness comparing a baseline evaluator (default: DeepEval `system_one` `JevEval`) against candidate DeepEval modes (`system_one` vs `hybrid`/`llm`):
+    ```bash
+    # Pure System One calibration (100% Jev-only, zero LLM calls, default)
+    uv run python scripts/side_by_side_eval.py --limit 6
 
-  # Opt-in Hybrid mode (LLM claim extraction + reasons, Jev verdicts)
-  uv run python scripts/side_by_side_eval.py --eval-mode hybrid --limit 6
-  ```
+    # Compare system_one baseline vs opt-in Hybrid mode
+    uv run python scripts/side_by_side_eval.py --eval-mode hybrid --limit 6
+    ```
+  - `src/nga/evaluation/graph_eval.py`: offline Knowledge Graph quality gate run during/after index builds (`build_graph`).
   See [`docs/2026-10-18-deepeval-migration-design.md`](docs/2026-10-18-deepeval-migration-design.md) for full architecture and evaluation details.
 
 ### 4. The Four Enterprise Evaluation Dashboards
@@ -592,8 +620,8 @@ The platform integrates **DeepEval (`>=4.3.1`)** with **TypeSafe Jev (`jev-1.13.
   - **Hybrid GraphRAG Search & Vector-to-Graph Seed Bridging (`src/nga/graphrag/search.py`)**: Combines canonical ID/alias resolution, stopword-filtered lexical/provenance scoring, and **Vector-to-Graph Seed Bridging** (`_extract_doc_bridge_signals`) so semantic symptom queries resolved by ChromaDB + TypeSafe Jev Reranker automatically seed the matching Knowledge Graph neighborhood. Improves DeepEval `ContextualRecallMetric` by **10.2x** (`5.4%` $\rightarrow$ `55.4%`) and `Manufacturing Quality JevEval` pass rate from **`18.8%` to `100.0%` (`4.94/5.0` Direct Jev)**. See [`docs/2026-10-25-knowledge-graph-quality-lessons-learned.md`](docs/2026-10-25-knowledge-graph-quality-lessons-learned.md) for the complete root-cause analysis and evaluation breakdown.
   - **Interactive Knowledge Graph Topology Explorer (`GET /api/graph/topology`)**: Built-in force-directed node-link canvas in the **🕸️ Graph Quality** tab supporting pan/zoom/drag, ego-network search (e.g., `tq-6012`, `class-a-defect`), entity-type legend filtering across all 15 `NGA_ENTITY_TYPES`, RBAC clearance filtering (`L1`–`L4`), directional relation arrows, and a live **Node Inspector** for bound aliases, incoming/outgoing triples, and document chunk provenance.
 - **Dashboard 2: Stepped Evaluation Suite**: Stratifies benchmark questions across 4 difficulty tiers: L1 (Single-Hop Fact) → L2 (Two-Hop Relation) → L3 (Three-Hop Cross-Doc) → L4 (Multi-Domain Challenge) with reasoning degradation slope analysis.
-- **Dashboard 3: A/B Testing & Release Gates**: Validates candidate runs against pure vector baselines with **6 Hard Release Criteria** (Pass Rate $\ge 85\%$, L3/L4 Uplift $\ge +10\%$, zero regressions, 100% Class A recall, $\le 12\text{s}$ latency ceiling, SQL injection safe).
-- **Dashboard 4: Multi-Model Arena**: Side-by-side benchmark comparing Claude 3.5 Sonnet, GPT-4o, Gemini 1.5 Pro/Flash, DeepSeek V3/R1, and Grok-2 on accuracy, latency, token costs, and Pareto efficiency.
+- **Dashboard 3: A/B Testing & Release Gates**: Validates candidate runs against baselines with enforced hard release gates: overall pass rate ($\ge 85\%$), L3/L4 uplift ($\ge +10\%$), zero regressions, `scoring_mode` guard (blocks `deterministic_only` unless `allow_deterministic_only=true`), grounding score ($\ge 0.85$), zero fabricated citations, DeepEval faithfulness ($\ge 0.85$), 100% Class A / QCR-501 recall, 100% SQL injection blocking, RBAC clearance enforcement, HITL trigger accuracy, and latency ceiling ($\le 12\text{s}$).
+- **Dashboard 4: Multi-Model Arena**: Compares **only real recorded runs** matched strictly by `model_name` (showing an explicit *Not recorded* state for missing models with zero synthetic fallback scores) across the active `MODEL_REGISTRY` (`DeepSeek V4.1 Flash`, `DeepSeek V4 Flash`, `DeepSeek V4 Pro`, `Claude Haiku 4.5`, `Claude Sonnet 4.5`, `Claude Opus 4.5`, `GPT-4.1`, `Gemini 2.5 Flash`) on accuracy, latency, real token costs, and Pareto efficiency.
 
 ### 5. Multi-Tier Caching System (`src/enterprise_agent/cache/`)
 SQLite-backed multi-tier cache to accelerate iterative development and evaluation (re-exported via `src/nga/cache/`):
@@ -602,11 +630,11 @@ SQLite-backed multi-tier cache to accelerate iterative development and evaluatio
 - **L2 (SQL)**: Caches validated `SELECT` queries via `cached_run_query`, automatically invalidated by database `data_version` etags.
 - **Cold vs. Hot Evaluation Modes**: Benchmark against an empty cache (`--cache-mode cold`) or evaluate warm repeated-query throughput (`--cache-mode hot`).
 
-### 6. Token Consumption & Cost Efficiency KPIs (Jev vs. Fallback)
-Quantifies operational token economics and ROI between **System One Jev acceleration** and **fallback/baseline configurations**:
-- **Token Consumption Efficiency Ratio (TCER)**: $\frac{T_{\text{in}}^{\text{Jev}} + T_{\text{out}}^{\text{Jev}}}{T_{\text{in}}^{\text{Fallback}} + T_{\text{out}}^{\text{Fallback}}}$ ($\le 0.45$ target across multi-hop queries).
-- **Zero Auxiliary Output Tokens**: Jev decisions produce zero output tokens ($T_{\text{out}} = 0$, $100\%$ elimination of decision completion tokens).
-- **Tool-Loop Truncation Savings**: Semantic early exit eliminates 2–6 redundant LLM agent turns, yielding up to **70% net cost savings** per 1k complex queries compared to mechanical circuit breaker fallbacks.
+### 6. Token Consumption & Estimated Counterfactual Efficiency KPIs
+Tracks actual token usage and cost alongside a clearly labeled counterfactual heuristic (not a measured A/B delta):
+- **Estimated Counterfactual TCER**: $\frac{T_{\text{in}}^{\text{Jev}} + T_{\text{out}}^{\text{Jev}}}{T_{\text{in}}^{\text{EstFallback}} + T_{\text{out}}^{\text{EstFallback}}}$ ($\le 0.45$ target across multi-hop queries), modeled against a heuristic 8-round fallback assumption and explicitly tagged `tcer_basis: "estimated_counterfactual"` in JSON payloads, Markdown reports, and UI tooltips.
+- **Model-Aware Pricing**: Token costs are looked up from the active `MODEL_REGISTRY` for the model actually invoked (`openrouter_list_approx`), setting `pricing_known: false` / `cost_usd: null` when a model slug is unpriced instead of silently billing at hardcoded default rates.
+- **Zero Auxiliary Output Tokens**: Jev System One decisions produce zero output tokens ($T_{\text{out}} = 0$, $100\%$ elimination of decision completion tokens).
 
 ---
 
@@ -618,12 +646,12 @@ The repository organizes tests into four dedicated subdirectories with clear bou
 | :--- | :--- | :--- | :--- |
 | **`tests/unit/`** | Fast unit tests: caching, routing, grounding, Jev reasoning, reranker, Headroom compression, episodic memory, release gates. | `uv run pytest tests/unit/ -v` | Offline / fully mocked |
 | **`tests/integration/`** | System & integration tests: vertical domain portability, generic RAG grounding & DeepEval contracts, manufacturing parity, Web UI APIs, stress tests. | `uv run pytest tests/integration/ -v` | In-memory / SQLite |
-| **`tests/benchmarks/`** | Stepped evaluation suite, curated benchmark runners, and Headroom multi-hop long reasoning chain benchmarks. | `uv run pytest tests/benchmarks/ -v` | Corpus / vector store |
+| **`tests/benchmarks/`** | Consolidated live agent benchmark (`test_benchmark.py` delegating to `eval_runner` with `--suite smoke|core|full`, default `core`). | `uv run pytest tests/benchmarks/test_benchmark.py --suite core -v` | Corpus / vector store |
 | **`tests/fixtures/`** | Benchmark ground truth datasets (`ground-truth.md`), seed configurations, and fixture assets. | Referenced by tests | Static |
 
 ```bash
-# Run all unit tests and long reasoning benchmarks (250+ tests, < 6s)
-uv run pytest tests/unit/ tests/benchmarks/test_long_reasoning_benchmark.py -v
+# Run all unit tests (offline / fully mocked)
+uv run pytest tests/unit/ -v
 
 # Run vertical domain portability and evaluation contracts integration tests
 uv run pytest tests/integration/test_vertical_domain_portability.py tests/integration/test_generic_rag_grounding_and_deepeval.py tests/integration/test_manufacturing_domain_pack_parity.py -v
@@ -644,8 +672,8 @@ uv run pytest -v
 
 All evaluation outputs and benchmark runs are structured under `reports/` organized by evaluation domain, execution date, and model:
 
-- **`reports/benchmarks/{YYYYMMDD}_{model_slug}/`**: Systematic benchmark runs across the 85 evaluation questions, storing markdown reports and JSON run ledgers timestamped by execution date and model.
-- **`reports/judge/{YYYYMMDD}/`**: TypeSafe Jev Judge vs. Classical LLM-as-a-Judge comparison reports, hallucination detection rates, and 5-dimension parallel question diagnostics.
+- **`reports/benchmarks/{YYYYMMDD}_{model_slug}/`**: Benchmark runs across `smoke` (8Q), `core` (24Q), `full` (85Q), `conflicts` (8Q), and `banking` (12Q) profiles, storing 5-pillar Markdown reports and JSON run ledgers timestamped by execution date and model.
+- **`reports/judge/{YYYYMMDD}/`**: Offline judge-calibration reports generated by `scripts/side_by_side_eval.py` comparing DeepEval `system_one` vs candidate modes/evaluators.
 - **`reports/graph/`**: Quantitative Knowledge Graph quality metrics (connectivity, orphan rate, relation distribution).
 - **`reports/multi_model/`**: Multi-model Pareto frontier analysis, latency vs. quality trade-offs, and TCER cost benchmarks.
 - **`reports/ci/`**: Historical trend ledgers (`history.json`), SVG trend charts (`trends.svg`), and CI release gate summaries.
@@ -659,7 +687,7 @@ All evaluation outputs and benchmark runs are structured under `reports/` organi
 .
 ├── domains/                          # Declarative Vertical Domain Packs
 │   ├── manufacturing/                # Automotive NGA domain pack (pack.yaml, data/)
-│   └── banking/                      # Banking AML & sanctions domain pack (pack.yaml, init_db.py, data/)
+│   └── banking/                      # Banking AML & sanctions pack (pack.yaml, eval_questions.json, init_db.py, data/)
 ├── src/
 │   ├── enterprise_agent/             # Canonical Generic Enterprise Agent Framework (Domain-Agnostic)
 │   │   ├── cache/                    # SQLite-backed multi-tier caching (L0/L1/L2)
@@ -684,7 +712,7 @@ All evaluation outputs and benchmark runs are structured under `reports/` organi
 │       ├── cli.py                    # Manufacturing terminal chat loop
 │       ├── compression/              # Shim re-exporting from enterprise_agent.compression
 │       ├── config.py                 # NGA configuration & environment bindings
-│       ├── evaluation/               # Shims re-exporting from enterprise_agent.evaluation
+│       ├── evaluation/               # eval_runner, baseline_eval, capability, graph_eval + enterprise_agent shims
 │       ├── graph/                    # NGA LangGraph nodes & workflow definitions
 │       ├── graphrag/                 # NetworkX knowledge graph & BFS hybrid retrieval
 │       ├── hitl/                     # Shim re-exporting from enterprise_agent.hitl
@@ -696,7 +724,7 @@ All evaluation outputs and benchmark runs are structured under `reports/` organi
 ├── tests/                            # Organized 4-tier testing hierarchy
 │   ├── unit/                         # Unit tests (cache, routing, grounding, judge, rerank, etc.)
 │   ├── integration/                  # Integration tests (vertical portability, grounding, UI, stress)
-│   ├── benchmarks/                   # Stepped evaluation & curated benchmark tests
+│   ├── benchmarks/                   # Consolidated live benchmark (test_benchmark.py: smoke/core/full)
 │   └── fixtures/                     # Test fixtures & ground truth datasets
 ├── reports/                          # Structured evaluation reports & benchmark artifacts
 │   ├── benchmarks/                   # Date & model-stamped benchmark reports (JSON & MD)
@@ -705,9 +733,9 @@ All evaluation outputs and benchmark runs are structured under `reports/` organi
 │   ├── multi_model/                  # Multi-model arena & Pareto frontier analyses
 │   ├── ci/                           # CI trend ledgers (history.json, trends.svg)
 │   └── eval/                         # Compatibility mirror for UI and tools
-├── scripts/                          # Utility & benchmark comparison scripts
-│   └── full_suite_judge_comparison.py# Jev Judge vs Classical LLM Judge full-suite runner
-├── eval-questions/                   # 85 synthetic benchmark evaluation questions
+├── scripts/                          # Utility & offline calibration scripts
+│   └── side_by_side_eval.py          # Offline judge-calibration tool (not a live agent benchmark)
+├── eval-questions/                   # 85 benchmark questions + canonical 8 conflict scenarios (conflicts.json)
 ├── eval-graph/                       # Gold standard manufacturing knowledge graph
 ├── database/                         # Seeded NGA SQLite production database (nga.db)
 ├── operator-sops/                    # Operator SOPs (Torque, adhesive, windshield)

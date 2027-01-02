@@ -13,10 +13,8 @@ from enterprise_agent.evaluation.judge import (
     JevScore,
     JudgeAPIError,
     LLMJudgeAPIError,
-    evaluate_with_jev,
     get_judge,
     is_api_error,
-    make_jev_judge,
     make_llm_judge,
 )
 
@@ -30,8 +28,6 @@ __all__ = [
     "FAILURE_MODE_CRITERIA",
     "JevEvaluationResult",
     "JevScore",
-    "make_jev_judge",
-    "evaluate_with_jev",
     "make_llm_judge",
     "get_judge",
     "PINNED_JEV_MODEL",

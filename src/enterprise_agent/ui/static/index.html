@@ -427,6 +427,21 @@
                   </select>
                 </div>
 
+                <div class="form-group">
+                  <label for="eval-scoring-mode">Scoring Engine &amp; Mode</label>
+                  <select id="eval-scoring-mode" class="form-control">
+                    <option value="system_one" selected>DeepEval System One (jev-1.13.0) — Default</option>
+                    <option value="hybrid">DeepEval Hybrid (System One + LLM Judge)</option>
+                    <option value="llm">DeepEval LLM Judge Only</option>
+                    <option value="deterministic_only">Deterministic Checks Only (No Judge)</option>
+                  </select>
+                </div>
+
+                <div class="form-group" style="display: flex; align-items: center; gap: 8px;">
+                  <input type="checkbox" id="eval-enable-grounding" checked>
+                  <label for="eval-enable-grounding" style="margin: 0; font-weight: 500;">Enable Corpus Grounding &amp; Citation Checks</label>
+                </div>
+
                 <button type="submit" class="btn btn-primary btn-block" id="btn-start-eval">
                   🚀 Launch Evaluation Run
                 </button>
@@ -435,7 +450,10 @@
 
             <!-- Eval Progress & Current Run Summary -->
             <div class="card eval-results-card">
-              <h3 class="card-title" id="eval-results-title">Benchmark Results</h3>
+              <div class="card-header-flex">
+                <h3 class="card-title" id="eval-results-title">Benchmark Results</h3>
+                <span class="badge" id="eval-scoring-mode-badge" style="display: none;"></span>
+              </div>
               
               <div id="eval-placeholder" class="eval-placeholder">
                 <div class="placeholder-icon">🎯</div>
@@ -453,8 +471,17 @@
               </div>
 
               <div id="eval-summary-content" style="display: none;">
+                <!-- Warning banner shown when TYPESAFE_API_KEY is missing or judge disabled -->
+                <div id="eval-deterministic-warning" style="display: none; margin-bottom: 1rem; padding: 10px 14px; border-radius: 8px; background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.45); color: #fbbf24; font-size: 0.85rem;">
+                  <strong>⚠ Deterministic-Only Mode:</strong> No DeepEval judge key (<code>TYPESAFE_API_KEY</code>) was active (or judging was disabled). Displayed pass rates reflect <strong>deterministic checks only</strong> and are <strong>not</strong> accuracy scores.
+                </div>
+
                 <!-- Summary cards -->
                 <div class="metric-cards-row" id="eval-metric-cards"></div>
+
+                <!-- Unbundled 5-Pillar Scorecard -->
+                <h4 class="section-subtitle">5-Pillar Scorecard</h4>
+                <div class="metric-cards-row" id="eval-pillar-cards" style="grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));"></div>
 
                 <!-- Category Breakdown Table -->
                 <h4 class="section-subtitle">Performance by Category</h4>
@@ -592,7 +619,7 @@
           <div class="pane-header">
             <div>
               <h2 class="pane-title">🤖 Multi-Model A/B Evaluation Arena</h2>
-              <p class="pane-subtitle">Side-by-side prompt execution across frontier providers (Claude 3.5 Sonnet, GPT-4o, Gemini, DeepSeek, Grok) comparing quality, latency, token costs, and Pareto efficiency.</p>
+              <p class="pane-subtitle">Side-by-side comparison of real recorded benchmark runs across the active OpenRouter stack (DeepSeek V4, Claude 4.5, GPT-4.1, Gemini 2.5 Flash) showing quality, latency, token costs, and Pareto efficiency. Models without a recorded run display as Not recorded.</p>
             </div>
             <div class="pane-actions">
               <button class="btn btn-outline" id="btn-refresh-multimodel">🔄 Refresh Leaderboard</button>

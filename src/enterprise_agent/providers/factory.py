@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import weakref
 from typing import Any
@@ -154,20 +155,30 @@ def make_embeddings(settings: Any) -> Embeddings:
 @traceable_if_enabled(run_type="chain", name="providers.make_chat_model")
 def make_chat_model(settings: Any, model_override: str | None = None) -> BaseChatModel:
     """Create a chat model, optionally overriding the model slug (for tier routing)."""
+    raw_max_tokens = getattr(settings, "llm_max_tokens", None)
+    if raw_max_tokens is None:
+        raw_max_tokens = (os.getenv("LLM_MAX_TOKENS") or "2048").strip()
+    max_tokens = int(raw_max_tokens)
+    if max_tokens <= 0:
+        raise ValueError(f"LLM_MAX_TOKENS must be a positive integer, got: {max_tokens}")
+
     if getattr(settings, "provider", None) == "ollama":
         from langchain_ollama import ChatOllama
         model = ChatOllama(
             model=model_override or settings.ollama_chat_model,
             base_url=settings.ollama_base_url,
+            num_predict=max_tokens,
         )
         return register_chat_model(model)
-
 
     from langchain_openai import ChatOpenAI
     model = ChatOpenAI(
         model=model_override or settings.openrouter_model,
         api_key=settings.openrouter_api_key,
         base_url=settings.openrouter_base_url,
+        # Cap output tokens to prevent OpenRouter 64k window credit reservations
+        # on low-credit keys (configurable via LLM_MAX_TOKENS / Settings.llm_max_tokens).
+        max_tokens=max_tokens,
         # Bound request time so a single stalled upstream call cannot freeze
         # the eval/agent loop (the OpenAI SDK default is 600s).
         timeout=60.0,

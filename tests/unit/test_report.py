@@ -293,8 +293,8 @@ def test_generate_markdown_report_includes_token_kpis_and_model():
 
     md = generate_markdown_report([r], run_label="test-tok-run", model_name="google/gemini-1.5-pro")
     assert "google/gemini-1.5-pro" in md
-    assert "Token Consumption & Cost Efficiency KPIs (Jev vs. Fallback)" in md
-    assert "Token Consumption Efficiency Ratio (TCER)" in md
+    assert "Token Consumption & Cost Efficiency KPIs (Estimated Counterfactual vs Fallback)" in md
+    assert "Estimated Counterfactual TCER" in md
     assert "Zero Jev output tokens" in md
     assert "Tokens" in md
     assert "TCER" in md
